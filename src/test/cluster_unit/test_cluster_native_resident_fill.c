@@ -1,24 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_native_resident_fill.c
- *	  Test filling a resident buffer during native acquisition.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_native_resident_fill.c
- *
- * NOTES
- *	  Full resident read: actual requester, native IO, disk/image and PCM
- *	  C. Transport peers, process interrupts and OS lock events are
- *	  leaves.
- *
- *-------------------------------------------------------------------------
- */
+/* Full resident read: actual requester, native IO, disk/image and PCM C.
+ * Transport peers, process interrupts and OS lock events are leaves. */
 #define NATIVE_RESIDENT_FILL_COMPOSITION
 #include "test_cluster_native_resident_fixture.inc"
 #undef NATIVE_RESIDENT_FILL_COMPOSITION

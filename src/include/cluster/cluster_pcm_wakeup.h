@@ -1,23 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * cluster_pcm_wakeup.h
- *	  Notify local waiters of cluster state changes.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/include/cluster/cluster_pcm_wakeup.h
- *
- * NOTES
- *	  Wake process-local observers of a published cluster gate or epoch
- *	  change.
- *
- *-------------------------------------------------------------------------
- */
+/* Wake process-local observers of a published cluster gate or epoch change. */
 #ifndef CLUSTER_PCM_WAKEUP_H
 #define CLUSTER_PCM_WAKEUP_H
 

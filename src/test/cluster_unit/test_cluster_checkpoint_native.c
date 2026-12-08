@@ -13,6 +13,8 @@
 #include "catalog/pg_control.h"
 #include "cluster/cluster_cf_authority.h"
 #include "cluster/cluster_cf_enqueue.h"
+#include "cluster/cluster_cf_storage.h"
+#include "cluster/cluster_conf.h"
 #include "cluster/cluster_clean_leave.h"
 #include "cluster/cluster_wal_thread.h"
 #include "cluster/cluster_wal_source.h"
@@ -90,12 +92,22 @@ static ClusterCfAttemptObservation cf_attempt;
 #include "test_cluster_cf_observation.inc"
 static unsigned retirement_polls, retire_remaining, required_retire_polls;
 static unsigned direct_wait_slices, writer_wait_step;
-static bool typed_wait, shutdown_on_wait, normal_stop_requested, shutdown_after_publish;
-static unsigned wait_log_count, budget_charges, exhaust_after_charge;
+static bool typed_wait, shutdown_on_wait, shutdown_on_retire_poll, shutdown_on_read_pending,
+	shutdown_on_direct_wait, shutdown_on_lock_fail, normal_stop_requested, shutdown_after_publish;
+static unsigned wait_log_count, yield_log_count, budget_charges, exhaust_after_charge;
 static int native_sqlstate;
 static int native_report_level;
 static char wait_detail[768];
+static char last_log_message[256];
+static char last_error_message[256];
+static char last_error_detail[512];
+static char last_error_hint[512];
 static LOCKMODE retiring_mode;
+static ClusterGesTimeoutSrc fixture_wait_source = CLUSTER_GES_TSRC_CV_WAIT_TIMEOUT;
+static TimestampTz fixture_now_us = 10000000;
+static int64 wait_clock_step_us = 0;
+static TimestampTz fixture_phase3_deadline = 0;
+static bool repeat_last_return = false;
 
 static void
 fixture_wait_slice(LOCKMODE mode)
@@ -103,7 +115,7 @@ fixture_wait_slice(LOCKMODE mode)
 	UT_ASSERT_EQ(retiring_mode, NoLock);
 	cf_attempt_begin(mode, false, NULL);
 	cf_attempt.result = CLUSTER_LOCK_ACQUIRE_FAIL_TIMEOUT;
-	cf_attempt.source = CLUSTER_GES_TSRC_CV_WAIT_TIMEOUT;
+	cf_attempt.source = fixture_wait_source;
 	cf_attempt.owner_state_at_return = CLUSTER_LOCK_OWNER_RETIRING;
 	cf_attempt.request_id = 100 + cf_attempt.sequence;
 	cf_attempt.request_epoch = 9;
@@ -126,6 +138,8 @@ void
 cluster_cf_retirement_poll(void)
 {
 	++retirement_polls;
+	if (shutdown_on_retire_poll)
+		normal_stop_requested = true;
 	if (retiring_mode != NoLock && --retire_remaining == 0)
 		retiring_mode = NoLock;
 }
@@ -194,12 +208,13 @@ cluster_authority_readiness_get(void)
 	return CLUSTER_AUTHORITY_RECOVERY_READY;
 }
 
+static ClusterFormationWitnessResult fixture_witness_result = CLUSTER_FORMATION_WITNESS_READY;
+
 ClusterFormationWitnessResult
 cluster_authority_startup_refresh_recovery(int timeout_ms)
 {
 	UT_ASSERT_EQ(timeout_ms, 100);
-	return retiring_mode == NoLock ? CLUSTER_FORMATION_WITNESS_READY
-								   : CLUSTER_FORMATION_WITNESS_UNSTABLE;
+	return retiring_mode == NoLock ? fixture_witness_result : CLUSTER_FORMATION_WITNESS_UNSTABLE;
 }
 static unsigned startup_directory_calls;
 static bool directory_before_selection;
@@ -220,11 +235,20 @@ static unsigned mount_waits;
 int cluster_cssd_heartbeat_interval_ms = 1000, cluster_cssd_dead_deadband_factor = 5;
 static unsigned self_seal_calls;
 static ClusterControlRootResult self_seal_returns[4];
+int cluster_cf_enqueue_timeout_ms = 30000;
+int cluster_phase3_timeout = 600;
+static bool repeat_last_install_return = false;
+
+TimestampTz
+cluster_phase3_startup_deadline(void)
+{
+	return fixture_phase3_deadline;
+}
 
 TimestampTz
 GetCurrentTimestamp(void)
 {
-	return 10000000;
+	return fixture_now_us;
 }
 bool
 TimestampDifferenceExceeds(TimestampTz start, TimestampTz end, int msec)
@@ -248,6 +272,35 @@ cluster_control_root_v3_self_seal_v1(const ClusterWalSourceRef *restart, uint64 
 	memset(out, 0, sizeof(*out));
 	memset(token, 0, sizeof(*token));
 	return self_seal_returns[self_seal_calls++];
+}
+extern int cluster_node_id;
+static ClusterCfContractState fixture_storage_contract = CLUSTER_CF_CONTRACT_CROSSNODE_VERIFIED;
+static int fixture_configured_node_count = 4;
+static const char *fixture_missing_peers_text = "node0(DEAD,not_admitted)";
+static int fixture_missing_peers_count = 1;
+static uint64 fixture_admitted_mask_lo = 0x0e;
+static unsigned warning_log_count;
+static char last_warning_message[256];
+static char last_warning_detail[512];
+
+ClusterCfContractState
+cluster_cf_contract_load(const char *pgdata pg_attribute_unused())
+{
+	return fixture_storage_contract;
+}
+int
+cluster_conf_node_count(void)
+{
+	return fixture_configured_node_count;
+}
+int
+cluster_config_members_format_missing_peers(char *buf, size_t buflen, uint64 *admitted_mask_lo_out)
+{
+	if (buf != NULL && buflen > 0)
+		snprintf(buf, buflen, "%s", fixture_missing_peers_text);
+	if (admitted_mask_lo_out != NULL)
+		*admitted_mask_lo_out = fixture_admitted_mask_lo;
+	return fixture_missing_peers_count;
 }
 ClusterConfigMountResult
 cluster_config_members_mount_status(void)
@@ -285,10 +338,8 @@ errstart(int l, const char *d pg_attribute_unused())
 	native_report_level = l;
 	if (l >= ERROR)
 		native_error_level = l;
-	if (l == LOG)
-		++wait_log_count;
 	/* Native ARM CRC dispatch may emit DEBUG1 during its first invocation. */
-	return l >= ERROR || l == LOG;
+	return l >= ERROR || l == WARNING || l == LOG;
 }
 bool
 errstart_cold(int l, const char *d)
@@ -296,8 +347,29 @@ errstart_cold(int l, const char *d)
 	return errstart(l, d);
 }
 int
-errmsg(const char *f pg_attribute_unused(), ...)
+errmsg(const char *f, ...)
 {
+	if (native_report_level == LOG) {
+		va_list args;
+		va_start(args, f);
+		vsnprintf(last_log_message, sizeof(last_log_message), f, args);
+		va_end(args);
+		if (strcmp(last_log_message, "checkpoint yielded to service normal shutdown") == 0)
+			++yield_log_count;
+		else
+			++wait_log_count;
+	} else if (native_report_level == WARNING) {
+		va_list args;
+		va_start(args, f);
+		vsnprintf(last_warning_message, sizeof(last_warning_message), f, args);
+		va_end(args);
+		++warning_log_count;
+	} else if (native_report_level >= ERROR) {
+		va_list args;
+		va_start(args, f);
+		vsnprintf(last_error_message, sizeof(last_error_message), f, args);
+		va_end(args);
+	}
 	return 0;
 }
 int
@@ -308,12 +380,28 @@ errdetail(const char *f, ...)
 		va_start(args, f);
 		vsnprintf(wait_detail, sizeof(wait_detail), f, args);
 		va_end(args);
+	} else if (native_report_level == WARNING) {
+		va_list args;
+		va_start(args, f);
+		vsnprintf(last_warning_detail, sizeof(last_warning_detail), f, args);
+		va_end(args);
+	} else if (native_report_level >= ERROR) {
+		va_list args;
+		va_start(args, f);
+		vsnprintf(last_error_detail, sizeof(last_error_detail), f, args);
+		va_end(args);
 	}
 	return 0;
 }
 int
-errhint(const char *f pg_attribute_unused(), ...)
+errhint(const char *f, ...)
 {
+	if (native_report_level >= ERROR) {
+		va_list args;
+		va_start(args, f);
+		vsnprintf(last_error_hint, sizeof(last_error_hint), f, args);
+		va_end(args);
+	}
 	return 0;
 }
 int
@@ -370,9 +458,13 @@ cluster_cf_lock(LOCKMODE m)
 	if (direct_wait_slices > 0) {
 		--direct_wait_slices;
 		fixture_wait_slice(m);
+		if (shutdown_on_direct_wait)
+			ShutdownRequestPending = true;
 		return false;
 	}
 	cf_attempt_begin(m, false, NULL);
+	if (!lock_ok && shutdown_on_lock_fail)
+		ShutdownRequestPending = true;
 	if (lock_ok)
 		cf_mode = m;
 	return lock_ok;
@@ -403,6 +495,8 @@ cluster_cf_authority_read_check(ControlFileData *o, bool *pending)
 		*pending = read_pending > 0;
 	if (read_pending > 0) {
 		read_pending--;
+		if (shutdown_on_read_pending)
+			normal_stop_requested = true;
 		return false;
 	}
 	if (read_error)
@@ -499,6 +593,8 @@ WaitLatch(Latch *l, int e, long t, uint32 event)
 	UT_ASSERT(!local_lock && CritSectionCount == 0);
 	UT_ASSERT_EQ(current.checkPoint, expected_control_checkpoint);
 	waits++;
+	if (wait_clock_step_us > 0)
+		fixture_now_us += wait_clock_step_us;
 	if (waits > 32)
 		siglongjmp(error_boundary, 1); /* Bound the fixture, never the product wait. */
 	if (shutdown_on_wait)
@@ -527,9 +623,13 @@ cluster_control_root_v3_checkpoint_publish(const ClusterControlRootIdentity *sel
 	memset(token, 0, sizeof(*token));
 	*control = *c;
 	control->checkPointCopy.nextOid = 60001;
-	UT_ASSERT(root_calls < lengthof(returns));
+	UT_ASSERT(repeat_last_return || root_calls < lengthof(returns));
 	if (shutdown_after_publish)
 		ShutdownRequestPending = true;
+	if (repeat_last_return && root_calls >= lengthof(returns)) {
+		root_calls++;
+		return fixture_root_result(returns[lengthof(returns) - 1]);
+	}
 	return fixture_root_result(returns[root_calls++]);
 }
 
@@ -610,7 +710,11 @@ cluster_control_root_v3_startup_checkpoint(const ClusterControlRootIdentity *sel
 	UT_ASSERT_EQ(current.checkPoint, expected_control_checkpoint);
 	*out = clusterStartupWriter;
 	out->phase = CLUSTER_WAL_STARTUP_DURABLE;
-	UT_ASSERT(startup_calls < lengthof(returns));
+	UT_ASSERT(repeat_last_return || startup_calls < lengthof(returns));
+	if (repeat_last_return && startup_calls >= lengthof(returns)) {
+		startup_calls++;
+		return fixture_root_result(returns[lengthof(returns) - 1]);
+	}
 	return fixture_root_result(returns[startup_calls++]);
 }
 
@@ -621,7 +725,11 @@ cluster_wal_thread_install_startup(const ClusterWalStartupImage *durable)
 	UT_ASSERT(!local_lock && CritSectionCount == 0 && startup_calls > 0);
 	UT_ASSERT_EQ(durable->phase, CLUSTER_WAL_STARTUP_DURABLE);
 	UT_ASSERT_EQ(current.checkPoint, expected_control_checkpoint);
-	UT_ASSERT(install_calls < lengthof(install_returns));
+	UT_ASSERT(repeat_last_install_return || install_calls < lengthof(install_returns));
+	if (repeat_last_install_return && install_calls >= lengthof(install_returns)) {
+		install_calls++;
+		return fixture_root_result(install_returns[lengthof(install_returns) - 1]);
+	}
 	return fixture_root_result(install_returns[install_calls++]);
 }
 
@@ -777,13 +885,33 @@ reset_fixture(void)
 	memset(&cf_attempt, 0, sizeof(cf_attempt));
 	retirement_polls = retire_remaining = direct_wait_slices = writer_wait_step = 0;
 	required_retire_polls = 3;
-	typed_wait = shutdown_on_wait = normal_stop_requested = shutdown_after_publish = false;
+	typed_wait = shutdown_on_wait = shutdown_on_retire_poll = shutdown_on_read_pending
+		= shutdown_on_direct_wait = shutdown_on_lock_fail = normal_stop_requested
+		= shutdown_after_publish = false;
 	retiring_mode = NoLock;
 	startup_binding_present = fail_prepare_with_binding = false;
-	wait_log_count = budget_charges = exhaust_after_charge = 0;
+	wait_log_count = yield_log_count = budget_charges = exhaust_after_charge = 0;
+	warning_log_count = 0;
 	native_sqlstate = 0;
 	native_report_level = 0;
 	wait_detail[0] = '\0';
+	last_log_message[0] = '\0';
+	last_error_message[0] = '\0';
+	last_warning_message[0] = '\0';
+	last_warning_detail[0] = '\0';
+	last_error_detail[0] = '\0';
+	last_error_hint[0] = '\0';
+	fixture_witness_result = CLUSTER_FORMATION_WITNESS_READY;
+	fixture_storage_contract = CLUSTER_CF_CONTRACT_CROSSNODE_VERIFIED;
+	fixture_configured_node_count = 4;
+	fixture_missing_peers_text = "node0(DEAD,not_admitted)";
+	fixture_missing_peers_count = 1;
+	fixture_admitted_mask_lo = 0x0e;
+	fixture_wait_source = CLUSTER_GES_TSRC_CV_WAIT_TIMEOUT;
+	fixture_now_us = 10000000;
+	wait_clock_step_us = 0;
+	fixture_phase3_deadline = 0;
+	repeat_last_return = false;
 	memset(&current, 0, sizeof(current));
 	current.checkPoint = expected_control_checkpoint = 100;
 	current.system_identifier = 1234;
@@ -818,6 +946,13 @@ reset_fixture(void)
 	change_ref_on_release = false;
 	native_writes = shutdown_calls = 0;
 	native_error_level = 0;
+	cluster_cf_enqueue_timeout_ms = 30000;
+	cluster_phase3_timeout = 600;
+	fixture_now_us = 10000000;
+	wait_clock_step_us = 0;
+	fixture_phase3_deadline = 0;
+	repeat_last_return = false;
+	repeat_last_install_return = false;
 	cluster_shared_config = cluster_enabled = cluster_controlfile_shared_authority = true;
 	memset(returns, 0, sizeof(returns));
 	memset(install_returns, 0, sizeof(install_returns));
@@ -846,16 +981,14 @@ prepare(int flags)
 {
 	if (sigsetjmp(error_boundary, 1))
 		return false;
-	ClusterCheckpointV3Prepare(flags, &candidate);
-	return true;
+	return ClusterCheckpointV3Prepare(flags, &candidate);
 }
 static bool
 publish(void)
 {
 	if (sigsetjmp(error_boundary, 1))
 		return false;
-	ClusterCheckpointV3Publish(&candidate, 220);
-	return true;
+	return ClusterCheckpointV3Publish(&candidate, 220);
 }
 
 UT_TEST(prepare_uses_short_owned_read)
@@ -1185,7 +1318,8 @@ UT_TEST(online_checkpoint_during_shutdown_signal_stays_online)
 	ShutdownRequestPending = true;
 	UT_ASSERT(!publish());
 	UT_ASSERT_EQ(root_calls, 0);
-	UT_ASSERT_EQ(native_error_level, ERROR);
+	UT_ASSERT_EQ(native_error_level, 0);
+	UT_ASSERT_EQ(yield_log_count, 1);
 	reset_fixture();
 	shutdown_after_publish = true;
 	UT_ASSERT(publish());
@@ -1617,7 +1751,7 @@ cluster_cf_phase2_verify_or_fail(const char *pgdata pg_attribute_unused())
 {
 	legacy_probes++;
 }
-static void
+void
 cluster_cf_enter_bootstrap_window_or_fail(void)
 {
 	legacy_windows++;
@@ -1703,6 +1837,19 @@ UT_TEST(shared_crash_control_refuses_before_untyped_publication)
 	selected = current;
 	UT_ASSERT(!startup_recovery_control_site());
 	UT_ASSERT_EQ(native_error_level, FATAL);
+	UT_ASSERT_EQ(native_sqlstate, ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE);
+	UT_ASSERT_EQ(strcmp(last_error_message,
+						"shared crash recovery startup control purpose is not available"),
+				 0);
+	UT_ASSERT(strstr(last_error_detail,
+					 "PGRAC_FAMILY=CONTROL_ROOT PGRAC_REASON=COLD_START_PURPOSE_PENDING")
+			  != NULL);
+	UT_ASSERT_EQ(strcmp(last_error_hint,
+						"Shared-config crash restart is not supported in this release. "
+						"Stop restarting this cluster and preserve the sealed WAL, shared "
+						"control root, voting disks, and logs; do not clear voting disks or "
+						"run pg_resetwal to bypass this refusal."),
+				 0);
 	UT_ASSERT_EQ(native_writes, 0);
 	UT_ASSERT_EQ(root_calls + startup_calls + install_calls, 0);
 	UT_ASSERT_EQ(memcmp(&selected, &current, sizeof(current)), 0);
@@ -2286,8 +2433,9 @@ UT_TEST(online_checkpoint_wait_yields_to_normal_shutdown)
 			UT_ASSERT_EQ(root_calls, 1);
 		}
 		UT_ASSERT_EQ(current.checkPoint, 100);
-		UT_ASSERT_EQ(native_error_level, ERROR);
-		UT_ASSERT_EQ(native_sqlstate, ERRCODE_QUERY_CANCELED);
+		UT_ASSERT_EQ(native_error_level, 0);
+		UT_ASSERT_EQ(native_sqlstate, 0);
+		UT_ASSERT_EQ(yield_log_count, 1);
 		UT_ASSERT_EQ(budget_charges, 0);
 		UT_ASSERT(ShutdownRequestPending);
 	}
@@ -2521,21 +2669,441 @@ UT_TEST(native_empty_input_requires_the_original_bound_initializer)
 	cluster_shared_catalog = cluster_xid_striping = true;
 }
 
+UT_TEST(online_checkpoint_yields_cleanly_at_all_six_sites_without_error)
+{
+	for (unsigned site = 0; site < 6; ++site) {
+		for (unsigned trigger = 0; trigger < 2; ++trigger) {
+			reset_fixture();
+			if (site == 0) {
+				if (trigger == 0)
+					ShutdownRequestPending = true;
+				else
+					normal_stop_requested = true;
+				UT_ASSERT(!prepare(CHECKPOINT_FORCE));
+				UT_ASSERT_EQ(retirement_polls, 0);
+				UT_ASSERT_EQ(reads, 0);
+				UT_ASSERT_EQ(waits, 0);
+			} else if (site == 1) {
+				shutdown_on_retire_poll = true;
+				UT_ASSERT(!prepare(CHECKPOINT_FORCE));
+				UT_ASSERT_EQ(retirement_polls, 1);
+				UT_ASSERT_EQ(reads, 0);
+				UT_ASSERT_EQ(waits, 0);
+			} else if (site == 2) {
+				if (trigger == 0) {
+					read_pending = 1;
+					shutdown_on_read_pending = true;
+				} else {
+					direct_wait_slices = 1;
+					shutdown_on_direct_wait = true;
+				}
+				UT_ASSERT(!prepare(CHECKPOINT_FORCE));
+				UT_ASSERT_EQ(reads, trigger == 0 ? 1 : 0);
+				UT_ASSERT_EQ(waits, 0);
+			} else if (site == 3) {
+				if (trigger == 0)
+					ShutdownRequestPending = true;
+				else
+					normal_stop_requested = true;
+				UT_ASSERT(!publish());
+				UT_ASSERT_EQ(retirement_polls, 0);
+				UT_ASSERT_EQ(root_calls, 0);
+				UT_ASSERT_EQ(waits, 0);
+			} else if (site == 4) {
+				shutdown_on_retire_poll = true;
+				UT_ASSERT(!publish());
+				UT_ASSERT_EQ(retirement_polls, 1);
+				UT_ASSERT_EQ(root_calls, 0);
+				UT_ASSERT_EQ(waits, 0);
+			} else {
+				returns[0] = trigger == 0 ? CLUSTER_CONTROL_ROOT_CAS_CONFLICT
+										  : CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
+				typed_wait = trigger != 0;
+				shutdown_after_publish = true;
+				UT_ASSERT(!publish());
+				UT_ASSERT_EQ(root_calls, 1);
+				UT_ASSERT_EQ(waits, 0);
+			}
+			UT_ASSERT_EQ(native_error_level, 0);
+			UT_ASSERT_EQ(native_sqlstate, 0);
+			UT_ASSERT_EQ(yield_log_count, 1);
+			UT_ASSERT_EQ(strcmp(last_log_message, "checkpoint yielded to service normal shutdown"),
+						 0);
+			UT_ASSERT_EQ(current.checkPoint, 100);
+			UT_ASSERT_EQ(local_updates, 0);
+			UT_ASSERT_EQ(budget_charges, 0);
+			if (site < 3)
+				UT_ASSERT_EQ(candidate.checkPoint, 0);
+		}
+	}
+}
+
+UT_TEST(usable_cf_hold_never_yields_and_hard_errors_still_raise_error)
+{
+	const ClusterControlRootResult hard_results[]
+		= { CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE, CLUSTER_CONTROL_ROOT_RELEASE_UNCERTAIN,
+			CLUSTER_CONTROL_ROOT_IO_ERROR, CLUSTER_CONTROL_ROOT_STALE_TOKEN };
+
+	for (unsigned mode = 0; mode < 2; ++mode) {
+		reset_fixture();
+		ShutdownRequestPending = true;
+		normal_stop_requested = true;
+		cf_mode = mode == 0 ? ShareLock : ExclusiveLock;
+		UT_ASSERT(!ClusterCheckpointYieldForShutdown(true));
+		UT_ASSERT_EQ(yield_log_count, 0);
+		UT_ASSERT_EQ(native_error_level, 0);
+	}
+
+	/* Hard prepare errors must raise ERROR even if a shutdown arrives concurrently. */
+	reset_fixture();
+	lock_ok = false;
+	shutdown_on_lock_fail = true;
+	UT_ASSERT(!prepare(CHECKPOINT_FORCE));
+	UT_ASSERT_EQ(native_error_level, ERROR);
+	UT_ASSERT_EQ(native_sqlstate, ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE);
+	UT_ASSERT_EQ(yield_log_count, 0);
+
+	/* Hard publish errors must raise ERROR even when shutdown becomes pending mid-call. */
+	for (unsigned i = 0; i < lengthof(hard_results); ++i) {
+		reset_fixture();
+		returns[0] = hard_results[i];
+		shutdown_after_publish = true;
+		UT_ASSERT(!publish());
+		UT_ASSERT_EQ(root_calls, 1);
+		UT_ASSERT_EQ(waits, 0);
+		UT_ASSERT_EQ(native_error_level, ERROR);
+		UT_ASSERT_EQ(native_sqlstate, ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE);
+		UT_ASSERT_EQ(yield_log_count, 0);
+		UT_ASSERT_EQ(current.checkPoint, 100);
+	}
+}
+
+UT_TEST(online_yield_followed_by_shutdown_checkpoint_completes)
+{
+	reset_fixture();
+	normal_stop_requested = true;
+	ShutdownRequestPending = true;
+	UT_ASSERT(!publish());
+	UT_ASSERT_EQ(native_error_level, 0);
+	UT_ASSERT_EQ(yield_log_count, 1);
+	UT_ASSERT_EQ(root_calls, 0);
+	UT_ASSERT_EQ(current.checkPoint, 100);
+
+	/* Subsequent shutdown checkpoint must not yield and must publish normally. */
+	UT_ASSERT(prepare(CHECKPOINT_IS_SHUTDOWN));
+	UT_ASSERT_EQ(candidate.checkPoint, 150);
+	candidate.checkPoint = 200;
+	candidate.state = DB_SHUTDOWNED;
+	UT_ASSERT(publish());
+	UT_ASSERT_EQ(shutdown_calls, 1);
+	UT_ASSERT_EQ(local_updates, 1);
+	UT_ASSERT_EQ(current.checkPoint, 200);
+	UT_ASSERT_EQ(native_error_level, 0);
+	UT_ASSERT_EQ(yield_log_count, 1);
+}
+
+UT_TEST(publish_retries_walr_unavailable_within_budget_and_fails_on_bound_or_hard)
+{
+	/* Online & shutdown: transient WALR_UNAVAILABLE (even after CF-S OK_GRANTED) retries and succeeds. */
+	for (int shutdown = 0; shutdown < 2; shutdown++) {
+		reset_fixture();
+		if (shutdown) {
+			ShutdownRequestPending = true;
+			candidate.state = DB_SHUTDOWNED;
+		}
+		cf_attempt_begin(ShareLock, false, NULL);
+		cf_attempt.result = CLUSTER_LOCK_ACQUIRE_OK_GRANTED;
+		cf_attempt.classified_wait = false;
+		returns[0] = CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE;
+		returns[1] = CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE;
+		returns[2] = CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+		UT_ASSERT(publish());
+		UT_ASSERT_EQ(root_calls, 3);
+		UT_ASSERT_EQ(waits, 2);
+		UT_ASSERT_EQ(wait_log_count, 1);
+		UT_ASSERT_EQ(native_error_level, 0);
+	}
+
+	/* Online bound: exceeding cluster_cf_enqueue_timeout_ms fails with ERROR. */
+	reset_fixture();
+	cluster_cf_enqueue_timeout_ms = 2000;
+	wait_clock_step_us = INT64CONST(1000000);
+	repeat_last_return = true;
+	returns[0] = returns[1] = returns[2] = returns[3] = CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE;
+	UT_ASSERT(!publish());
+	UT_ASSERT_EQ(native_error_level, ERROR);
+	UT_ASSERT_EQ(native_sqlstate, ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE);
+	UT_ASSERT_EQ(waits, 2);
+	UT_ASSERT_EQ(root_calls, 3);
+	UT_ASSERT_EQ(wait_log_count, 1);
+
+	/* Shutdown bound: exhausting shutdown wait budget fails with ERROR. */
+	reset_fixture();
+	ShutdownRequestPending = true;
+	candidate.state = DB_SHUTDOWNED;
+	exhaust_after_charge = 2;
+	repeat_last_return = true;
+	returns[0] = returns[1] = returns[2] = returns[3] = CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE;
+	UT_ASSERT(!publish());
+	UT_ASSERT_EQ(native_error_level, ERROR);
+	UT_ASSERT_EQ(native_sqlstate, ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE);
+	UT_ASSERT_EQ(budget_charges, 2);
+	UT_ASSERT_EQ(wait_log_count, 1);
+
+	/* Hard errors never retry. */
+	{
+		ClusterControlRootResult hard[]
+			= { CLUSTER_CONTROL_ROOT_STALE_TOKEN, CLUSTER_CONTROL_ROOT_RELEASE_UNCERTAIN,
+				CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT };
+		for (unsigned i = 0; i < lengthof(hard); i++) {
+			reset_fixture();
+			returns[0] = hard[i];
+			UT_ASSERT(!publish());
+			UT_ASSERT_EQ(native_error_level, ERROR);
+			UT_ASSERT_EQ(root_calls, 1);
+			UT_ASSERT_EQ(waits, 0);
+		}
+	}
+}
+
+UT_TEST(startup_publish_retries_walr_unavailable_within_phase3_deadline)
+{
+	/* Both durable (step 0) and install (step 1) retry WALR_UNAVAILABLE and succeed. */
+	for (unsigned step = 0; step < 2; step++) {
+		startup_fixture();
+		fixture_phase3_deadline = fixture_now_us + INT64CONST(30000000);
+		cf_attempt_begin(ShareLock, false, NULL);
+		cf_attempt.result = CLUSTER_LOCK_ACQUIRE_OK_GRANTED;
+		cf_attempt.classified_wait = false;
+		if (step == 0) {
+			returns[0] = CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE;
+			returns[1] = CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE;
+			returns[2] = CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+		} else {
+			install_returns[0] = CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE;
+			install_returns[1] = CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE;
+			install_returns[2] = CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+		}
+		UT_ASSERT(startup_publish());
+		UT_ASSERT(clusterStartupWriterInstalled);
+		UT_ASSERT_EQ(startup_calls, step == 0 ? 3 : 1);
+		UT_ASSERT_EQ(install_calls, step == 1 ? 3 : 1);
+		UT_ASSERT_EQ(waits, 2);
+		UT_ASSERT_EQ(wait_log_count, 1);
+	}
+
+	/* Exceeding phase3 deadline stops retrying and raises ERROR. */
+	startup_fixture();
+	fixture_phase3_deadline = fixture_now_us + INT64CONST(2000000);
+	wait_clock_step_us = INT64CONST(1000000);
+	repeat_last_return = true;
+	returns[0] = returns[1] = returns[2] = returns[3] = CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE;
+	UT_ASSERT(!startup_publish());
+	UT_ASSERT(!clusterStartupWriterInstalled);
+	UT_ASSERT_EQ(native_error_level, ERROR);
+	UT_ASSERT_EQ(waits, 2);
+	UT_ASSERT_EQ(startup_calls, 3);
+	UT_ASSERT_EQ(wait_log_count, 1);
+
+	/* Hard errors fail immediately without retry. */
+	{
+		ClusterControlRootResult hard[]
+			= { CLUSTER_CONTROL_ROOT_STALE_TOKEN, CLUSTER_CONTROL_ROOT_RELEASE_UNCERTAIN,
+				CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT };
+		for (unsigned i = 0; i < lengthof(hard); i++) {
+			startup_fixture();
+			fixture_phase3_deadline = fixture_now_us + INT64CONST(30000000);
+			returns[0] = hard[i];
+			UT_ASSERT(!startup_publish());
+			UT_ASSERT_EQ(native_error_level, ERROR);
+			UT_ASSERT_EQ(startup_calls, 1);
+			UT_ASSERT_EQ(waits, 0);
+		}
+	}
+}
+
+UT_TEST(cf_transient_ges_congestion_retries_and_respects_bounds_and_hard_errors)
+{
+	static const ClusterGesTimeoutSrc transient[]
+		= { CLUSTER_GES_TSRC_REPLY_WAIT_TABLE_FULL,	   CLUSTER_GES_TSRC_MASTER_WAIT_QUEUE_FULL,
+			CLUSTER_GES_TSRC_OUTBOUND_RING_FULL,	   CLUSTER_GES_TSRC_RETRANSMIT_EXHAUSTED,
+			CLUSTER_GES_TSRC_MASTER_REJECT_QUEUE_FULL, CLUSTER_GES_TSRC_MASTER_REJECT_TIMEOUT };
+	static const ClusterGesTimeoutSrc excluded[] = { CLUSTER_GES_TSRC_NONE,
+													 CLUSTER_GES_TSRC_NULL_ARG,
+													 CLUSTER_GES_TSRC_NATIVE_PROBE_TIMEOUT,
+													 CLUSTER_GES_TSRC_BLOCK0_REPLY_MISSING,
+													 CLUSTER_GES_TSRC_BLOCK0_REPLY_ABANDONED,
+													 CLUSTER_GES_TSRC_BLOCK0_GUARD_INCONSISTENT,
+													 CLUSTER_GES_TSRC_BLOCK0_MASTER_REJECT };
+
+	/* All 6 transient GES congestion sources retry with one-shot LOG in Prepare & Publish. */
+	for (unsigned i = 0; i < lengthof(transient); ++i) {
+		reset_fixture();
+		fixture_wait_source = transient[i];
+		direct_wait_slices = 2;
+		UT_ASSERT(prepare(CHECKPOINT_FORCE));
+		UT_ASSERT_EQ(waits, 2 * required_retire_polls);
+		UT_ASSERT_EQ(wait_log_count, 1);
+
+		reset_fixture();
+		fixture_wait_source = transient[i];
+		typed_wait = true;
+		returns[0] = returns[1] = CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
+		returns[2] = CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+		UT_ASSERT(publish());
+		UT_ASSERT_EQ(root_calls, 3);
+		UT_ASSERT_EQ(waits, 2 * required_retire_polls);
+		UT_ASSERT_EQ(wait_log_count, 1);
+	}
+
+	/* Shutdown bound: sustained transient GES congestion fails when shutdown budget expires. */
+	reset_fixture();
+	ShutdownRequestPending = true;
+	candidate.state = DB_SHUTDOWNED;
+	fixture_wait_source = CLUSTER_GES_TSRC_MASTER_REJECT_QUEUE_FULL;
+	typed_wait = true;
+	repeat_last_return = true;
+	exhaust_after_charge = 2;
+	returns[0] = returns[1] = returns[2] = returns[3] = CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
+	UT_ASSERT(!publish());
+	UT_ASSERT_EQ(native_error_level, ERROR);
+	UT_ASSERT_EQ(native_sqlstate, ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE);
+	UT_ASSERT_EQ(budget_charges, 2);
+	UT_ASSERT_EQ(wait_log_count, 1);
+
+	/* Online yield: sustained transient congestion yields cleanly without ERROR when shutdown arrives. */
+	reset_fixture();
+	fixture_wait_source = CLUSTER_GES_TSRC_OUTBOUND_RING_FULL;
+	typed_wait = true;
+	repeat_last_return = true;
+	shutdown_on_wait = true;
+	returns[0] = returns[1] = returns[2] = returns[3] = CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
+	UT_ASSERT(!publish());
+	UT_ASSERT_EQ(native_error_level, 0);
+	UT_ASSERT_EQ(native_sqlstate, 0);
+	UT_ASSERT_EQ(yield_log_count, 1);
+	UT_ASSERT_EQ(waits, 1);
+	UT_ASSERT_EQ(wait_log_count, 1);
+
+	/* Startup phase-3 deadline bound: transient congestion retries before deadline, fails at it. */
+	startup_fixture();
+	required_retire_polls = 1;
+	fixture_wait_source = CLUSTER_GES_TSRC_MASTER_REJECT_TIMEOUT;
+	fixture_phase3_deadline = fixture_now_us + INT64CONST(2000000);
+	wait_clock_step_us = INT64CONST(1000000);
+	typed_wait = true;
+	repeat_last_return = true;
+	returns[0] = returns[1] = returns[2] = returns[3] = CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
+	UT_ASSERT(!startup_publish());
+	UT_ASSERT(!clusterStartupWriterInstalled);
+	UT_ASSERT_EQ(native_error_level, ERROR);
+	UT_ASSERT_EQ(waits, 2);
+	UT_ASSERT_EQ(startup_calls, 3);
+	UT_ASSERT_EQ(wait_log_count, 1);
+
+	/* Excluded sources never retry and fail closed immediately. */
+	for (unsigned i = 0; i < lengthof(excluded); ++i) {
+		reset_fixture();
+		fixture_wait_source = excluded[i];
+		typed_wait = true;
+		returns[0] = CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
+		UT_ASSERT(!publish());
+		UT_ASSERT_EQ(native_error_level, ERROR);
+		UT_ASSERT_EQ(root_calls, 1);
+		UT_ASSERT_EQ(waits, 0);
+		UT_ASSERT_EQ(wait_log_count, 0);
+	}
+}
+UT_TEST(unverified_storage_contract_fatals_58r18_before_w3_wait)
+{
+	/* Multi-node + UNVERIFIED -> immediate FATAL 58R18 with zero WaitLatch calls. */
+	writer_begin_fixture();
+	fixture_configured_node_count = 4;
+	fixture_storage_contract = CLUSTER_CF_CONTRACT_UNVERIFIED;
+	UT_ASSERT(!startup_first_native_site());
+	UT_ASSERT_EQ(waits, 0);
+	UT_ASSERT_EQ(advance_calls, 0);
+	UT_ASSERT_EQ(native_error_level, FATAL);
+	UT_ASSERT_EQ(native_sqlstate, ERRCODE_CLUSTER_STORAGE_CONTRACT_UNVERIFIED);
+	UT_ASSERT(strstr(last_error_detail, "STORAGE_CONTRACT_UNVERIFIED") != NULL);
+	UT_ASSERT(last_error_hint[0] != '\0');
+
+	/* Single-node + UNVERIFIED -> not blocked by cross-node contract gate. */
+	writer_begin_fixture();
+	fixture_configured_node_count = 1;
+	fixture_storage_contract = CLUSTER_CF_CONTRACT_UNVERIFIED;
+	UT_ASSERT(startup_first_native_site());
+	UT_ASSERT_EQ(advance_calls, 1);
+}
+
+UT_TEST(w3_mount_wait_emits_periodic_warning_and_fatals_53r08_at_deadline)
+{
+	/* Case 1: P2 topology (verified peers hold quorum, proof == READY, missing node0). */
+	writer_begin_fixture();
+	mount_result = CLUSTER_CONFIG_MOUNT_UNPROVEN;
+	fixture_witness_result = CLUSTER_FORMATION_WITNESS_READY;
+	fixture_missing_peers_text = "node0(DEAD,not_admitted)";
+	fixture_phase3_deadline = fixture_now_us + INT64CONST(15000000);
+	wait_clock_step_us = INT64CONST(2500000);
+	UT_ASSERT(!startup_first_native_site());
+	UT_ASSERT(warning_log_count >= 2);
+	UT_ASSERT(strstr(last_warning_detail, "PGRAC_REASON=MOUNT_WAIT_PENDING") != NULL);
+	UT_ASSERT(strstr(last_warning_detail, "node0(DEAD,not_admitted)") != NULL);
+	UT_ASSERT_EQ(native_error_level, FATAL);
+	UT_ASSERT_EQ(native_sqlstate, ERRCODE_CLUSTER_PHASE_TRANSITION_TIMEOUT);
+	UT_ASSERT(strstr(last_error_detail, "PGRAC_REASON=MOUNT_WAIT_TIMEOUT") != NULL);
+	UT_ASSERT(strstr(last_error_detail, "node0(DEAD,not_admitted)") != NULL);
+	UT_ASSERT(last_error_hint[0] != '\0');
+
+	/* Case 2: P1 topology (verified peer lost quorum, proof != READY, missing node1..3). */
+	writer_begin_fixture();
+	mount_result = CLUSTER_CONFIG_MOUNT_UNPROVEN;
+	fixture_witness_result = CLUSTER_FORMATION_WITNESS_UNSTABLE;
+	fixture_missing_peers_text = "node1(DEAD),node2(DEAD),node3(DEAD)";
+	fixture_missing_peers_count = 3;
+	fixture_admitted_mask_lo = 0x01;
+	fixture_phase3_deadline = fixture_now_us + INT64CONST(15000000);
+	wait_clock_step_us = INT64CONST(2500000);
+	UT_ASSERT(!startup_first_native_site());
+	UT_ASSERT(warning_log_count >= 2);
+	UT_ASSERT(strstr(last_warning_detail, "node1(DEAD),node2(DEAD),node3(DEAD)") != NULL);
+	UT_ASSERT_EQ(native_error_level, FATAL);
+	UT_ASSERT_EQ(native_sqlstate, ERRCODE_CLUSTER_PHASE_TRANSITION_TIMEOUT);
+	UT_ASSERT(strstr(last_error_detail, "node1(DEAD),node2(DEAD),node3(DEAD)") != NULL);
+}
+
+UT_TEST(w3_healthy_mount_under_5s_emits_zero_warnings)
+{
+	writer_begin_fixture();
+	mount_waits = 2;
+	fixture_phase3_deadline = fixture_now_us + INT64CONST(60000000);
+	wait_clock_step_us = INT64CONST(20000);
+	UT_ASSERT(startup_first_native_site());
+	UT_ASSERT_EQ(waits, 2);
+	UT_ASSERT_EQ(warning_log_count, 0);
+}
+
 int
 main(void)
 {
 	if (getenv("PGRAC_CF_CONSUMERS_ONLY") != NULL) {
-		UT_PLAN(6);
+		UT_PLAN(9);
 		UT_RUN(startup_configuration_and_selection_retire_before_reobserving);
 		UT_RUN(writer_begin_retries_only_its_unfinished_step);
 		UT_RUN(startup_checkpoint_retries_durable_install_and_readback_separately);
 		UT_RUN(checkpoint_prepare_publish_retire_before_new_attempt);
 		UT_RUN(online_checkpoint_wait_yields_to_normal_shutdown);
+		UT_RUN(online_checkpoint_yields_cleanly_at_all_six_sites_without_error);
+		UT_RUN(usable_cf_hold_never_yields_and_hard_errors_still_raise_error);
+		UT_RUN(online_yield_followed_by_shutdown_checkpoint_completes);
 		UT_RUN(cf_observation_saturation_never_wraps_or_reuses_an_old_receipt);
 		UT_DONE();
 		return ut_failed_count != 0;
 	}
-	UT_PLAN(67);
+	UT_PLAN(76);
+	UT_RUN(online_checkpoint_yields_cleanly_at_all_six_sites_without_error);
+	UT_RUN(usable_cf_hold_never_yields_and_hard_errors_still_raise_error);
+	UT_RUN(online_yield_followed_by_shutdown_checkpoint_completes);
 	UT_RUN(native_empty_input_requires_the_original_bound_initializer);
 	UT_RUN(shutdown_wait_log_carries_the_remaining_wait_budget);
 	UT_RUN(writer_prepare_nonok_with_binding_is_not_retried_or_cleared);
@@ -2603,6 +3171,12 @@ main(void)
 	UT_RUN(native_startup_insert_has_no_link_or_page_from_predecessor);
 	UT_RUN(native_first_record_has_zero_xl_prev_only_for_bound_successor);
 	UT_RUN(native_startup_flush_requires_bound_owner_and_exact_timeline);
+	UT_RUN(publish_retries_walr_unavailable_within_budget_and_fails_on_bound_or_hard);
+	UT_RUN(startup_publish_retries_walr_unavailable_within_phase3_deadline);
+	UT_RUN(cf_transient_ges_congestion_retries_and_respects_bounds_and_hard_errors);
+	UT_RUN(unverified_storage_contract_fatals_58r18_before_w3_wait);
+	UT_RUN(w3_mount_wait_emits_periodic_warning_and_fatals_53r08_at_deadline);
+	UT_RUN(w3_healthy_mount_under_5s_emits_zero_warnings);
 	UT_DONE();
 	return ut_failed_count != 0;
 }

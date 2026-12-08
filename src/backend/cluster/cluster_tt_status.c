@@ -1209,8 +1209,9 @@ cluster_tt_status_generation(void)
 
 /*
  * cluster_tt_status_bump_self_consumer_hit -- internal counter bump used
- * by D6 commit hook to record the runtime self-consumer lookup
- * (spec-3.1 v0.4 N7).  Only D5/D6 should call this.
+ * by D5/D6 commit/abort hook in assert builds (USE_ASSERT_CHECKING) to
+ * record the N7 self-consumer lookup.  Non-assert builds expose SQL NULL
+ * for self_consumer_hit_count in pg_cluster_state.
  */
 static void
 cluster_tt_status_bump_self_consumer_hit(void)

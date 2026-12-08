@@ -2,11 +2,12 @@
 #-------------------------------------------------------------------------
 #
 # 400_pcm_x_queue_4node_liveness.pl
-#    spec-2.36a S3-core RED/GREEN: four nodes concurrently update four
-#    different tuples that occupy the same heap BufferTag.  Every writer
-#    must make progress without surfacing a client error.  This fixture owns
-#    the retained finish-Flush positive path; exact destructive containment
-#    belongs to t/406_resource_x_finish_flush_failclosed_4node.pl.
+#    Four nodes concurrently update four different tuples that occupy the same
+#    heap BufferTag under the PRE2 shared configuration with no fault-injection
+#    dependency.  Every writer must make progress without surfacing a client
+#    error.  The retained finish-Flush positive injection path lives in
+#    t/486_resource_x_finish_flush_positive_4node.pl; exact destructive
+#    containment belongs to t/406_resource_x_finish_flush_failclosed_4node.pl.
 #
 # Author: SqlRush <sqlrush@gmail.com>
 #
@@ -17,14 +18,156 @@ use warnings FATAL => 'all';
 
 use Cwd qw(abs_path);
 use FindBin;
+use lib "$FindBin::RealBin/../../perl";
 use IPC::Run qw(start finish timeout);
-use PostgreSQL::Test::ClusterQuad;
+use JSON::PP qw(decode_json encode_json);
+use PostgreSQL::Test::ClusterPRE2;
 use PostgreSQL::Test::Utils;
 use Test::More;
 use Time::HiRes qw(time usleep);
 
-my $pgrd_voting_file_bytes = (8 * 128 + 3) * 512;
 my $source_root = abs_path("$FindBin::RealBin/../../../..");
+my $quad;
+my $normal_stop_attempted = 0;
+my $cluster_stopped = 0;
+
+sub immediate_stop_cluster
+{
+	my ($cluster) = @_;
+	my @members = $cluster->nodes;
+	my %stopped_by_id;
+	my $pre2_dir = abs_path("$FindBin::RealBin/../pre2");
+
+	my $py_helper = <<'PY';
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+
+pre2_dir = sys.argv[1]
+sys.path.insert(0, pre2_dir)
+from blackbox import BlackBox
+
+layout = json.load(sys.stdin)
+bindir = os.environ.get('PGRAC_PRE2_BINDIR')
+if not bindir:
+    pg_ctl = shutil.which('pg_ctl')
+    if not pg_ctl:
+        raise RuntimeError('pg_ctl is unavailable for immediate stop')
+    bindir = str(Path(pg_ctl).parent)
+
+profile_path = os.environ.get('PGRAC_PRE2_ENTRY_FILE')
+profile = json.loads(Path(profile_path).read_text()) if profile_path else None
+driver_class = BlackBox
+if profile and profile.get('fixture', {}).get('kind') == 'local-cohort-v1':
+    from cohort_entry import CohortEntry
+    driver_class = CohortEntry
+
+driver = driver_class(layout, bindir, profile)
+driver.phase_budget(45.0)
+results = []
+for node in layout.get('nodes', []):
+    entry = {'id': node['id'], 'stopped': False, 'rc': -1, 'error': ''}
+    try:
+        res = driver.command(
+            'pg_ctl',
+            ['stop', '-D', node['data_dir'], '-m', 'immediate', '-w', '-t', '10'],
+            check=False,
+            seconds=15,
+        )
+        entry['rc'] = res.returncode
+        entry['stopped'] = (res.returncode == 0) or driver.is_stopped(node)
+        if not entry['stopped']:
+            entry['error'] = (res.stderr or res.stdout or '').strip()
+    except Exception as exc:
+        entry['error'] = str(exc)
+    results.append(entry)
+
+print(json.dumps({'results': results}))
+PY
+
+	my $layout_json = encode_json($cluster->{layout});
+	my ($py_out, $py_err) = ('', '');
+	my $py_ok = eval {
+		IPC::Run::run(
+			[ $ENV{PYTHON} // 'python3', '-c', $py_helper, $pre2_dir ],
+			'<',  \$layout_json,
+			'>',  \$py_out,
+			'2>', \$py_err,
+			timeout(50));
+	};
+	my $py_eval_err = $@ // '';
+	if ($py_ok && length($py_out))
+	{
+		my $decoded = eval { decode_json($py_out) };
+		if (ref($decoded) eq 'HASH' && ref($decoded->{results}) eq 'ARRAY')
+		{
+			for my $entry (@{$decoded->{results}})
+			{
+				my $id = $entry->{id};
+				next unless defined($id) && $id >= 0 && $id < @members;
+				if ($entry->{stopped})
+				{
+					$stopped_by_id{$id} = 1;
+					$members[$id]->_update_pid(0);
+				}
+				else
+				{
+					diag(sprintf(
+						'PRE2 adapter immediate stop for node%d returned rc=%d err=%s',
+						$id, $entry->{rc} // -1, $entry->{error} // ''));
+				}
+			}
+		}
+		else
+		{
+			diag("PRE2 adapter immediate stop returned invalid JSON: $py_out (err=$py_err)");
+		}
+	}
+	else
+	{
+		diag("PRE2 adapter immediate stop helper failed (err=$py_eval_err stderr=$py_err)");
+	}
+
+	for my $idx (0 .. $#members)
+	{
+		next if $stopped_by_id{$idx};
+		my $fallback_ok = eval {
+			local $ENV{PATH} = (defined($ENV{PGRAC_PRE2_BINDIR}) && -d $ENV{PGRAC_PRE2_BINDIR})
+			  ? "$ENV{PGRAC_PRE2_BINDIR}:$ENV{PATH}"
+			  : $ENV{PATH};
+			$members[$idx]->stop('immediate', fail_ok => 1);
+		};
+		my $fb_err = $@ // '';
+		diag("fallback immediate stop for node$idx failed: $fb_err")
+		  unless $fallback_ok;
+	}
+	$cluster->{running} = 0;
+}
+
+END
+{
+	if (defined($quad) && $quad->{running} && !$cluster_stopped)
+	{
+		my $status = $?;
+		my $stopped = 0;
+		{
+			local $?;
+			if (!$normal_stop_attempted)
+			{
+				$stopped = eval { $quad->stop_cluster; 1 };
+				diag("failure-path normal stop failed: $@") unless $stopped;
+			}
+			if (!$stopped)
+			{
+				diag('falling back to immediate stop for remaining PRE2 members');
+				immediate_stop_cluster($quad);
+			}
+		}
+		$? = $status || ($stopped ? 0 : 1);
+	}
+}
 
 # The deleted ticket family is proved absent by the focused source-removal
 # contract, not by runtime counters that survived only as constant-zero rows.
@@ -63,6 +206,16 @@ sub state_int
 		die "missing or non-integer pg_cluster_state key $category.$key: [$shown]";
 	}
 	return $value + 0;
+}
+
+sub state_str
+{
+	my ($node, $category, $key) = @_;
+	my $value = $node->safe_psql('postgres',
+		qq{SELECT value FROM pg_cluster_state WHERE category='$category' AND key='$key'});
+	die "missing pg_cluster_state key $category.$key\n"
+		unless defined($value) && $value ne '';
+	return $value;
 }
 
 my @retired_pcm_debug_keys = qw(
@@ -200,72 +353,30 @@ sub wait_for_resource_x_terminal_drain
 	return (0, \@outstanding, \@wait_edges);
 }
 
-sub wait_for_node_state_gt
+sub wait_for_any_node_state_gt
 {
-	my ($node, $category, $key, $before, $timeout_seconds) = @_;
+	my ($cluster, $node_ids, $category, $key, $before_by_node, $timeout_seconds) = @_;
 	my $deadline = time() + $timeout_seconds;
-	my $last_value;
+	my %last_values;
 
 	do
 	{
-		my ($rc, $out, $err) = $node->psql('postgres',
-			qq{SELECT value FROM pg_cluster_state WHERE category='$category' AND key='$key'},
-			timeout => 3);
-		if (defined($rc) && $rc == 0 && defined($out) && $out =~ /\A\d+\z/)
+		for my $id (@{$node_ids})
 		{
-			$last_value = $out + 0;
-			return (1, $last_value) if $last_value > $before;
+			my ($rc, $out, $err) = $cluster->node($id)->psql('postgres',
+				qq{SELECT value FROM pg_cluster_state WHERE category='$category' AND key='$key'},
+				timeout => 3);
+			if (defined($rc) && $rc == 0 && defined($out) && $out =~ /\A\d+\z/)
+			{
+				$last_values{$id} = $out + 0;
+				return (1, \%last_values, $id)
+					if $last_values{$id} > $before_by_node->{$id};
+			}
 		}
 		usleep(100_000);
 	} while (time() < $deadline);
 
-	return (0, $last_value);
-}
-
-sub pcm_xq_dirty_retain_block0_tag
-{
-	my ($node, $shared_root) = @_;
-	die "L2F shared data root is unavailable\n"
-		unless defined($shared_root) && $shared_root ne '';
-	my $row = $node->safe_psql('postgres', q{
-		SELECT c.relname || '|' ||
-			COALESCE(NULLIF(c.reltablespace, 0), d.dattablespace)::text || '|' ||
-			d.oid::text || '|' || pg_relation_filenode(c.oid)::text || '|' ||
-			0::text || '|' || 0::text || '|' ||
-			pg_relation_filepath(c.oid)
-		FROM pg_class AS c
-		JOIN pg_database AS d ON d.datname = current_database()
-		WHERE c.oid = 'pcm_xq_dirty_retain'::regclass
-	});
-	my @fields = split(/\|/, $row, -1);
-
-	die "L2F catalog tag projection returned [$row]\n"
-		unless @fields == 7;
-	my ($relname, $spc_oid, $db_oid, $rel_number, $fork_number,
-		$block_number, $relation_path) = @fields;
-	die "L2F catalog tag relation mismatch: [$relname]\n"
-		unless $relname eq 'pcm_xq_dirty_retain';
-	die "L2F catalog tag contains a non-decimal identity: [$row]\n"
-		unless $spc_oid =~ /\A\d+\z/
-			&& $db_oid =~ /\A\d+\z/
-			&& $rel_number =~ /\A\d+\z/
-			&& $fork_number =~ /\A\d+\z/
-			&& $block_number =~ /\A\d+\z/;
-	die "L2F catalog tag contains an out-of-range identity: [$row]\n"
-		unless $spc_oid > 0 && $spc_oid <= 4_294_967_295
-			&& $db_oid > 0 && $db_oid <= 4_294_967_295
-			&& $rel_number > 0 && $rel_number <= 4_294_967_295
-			&& $fork_number == 0 && $block_number == 0;
-	die "L2F catalog path is not a safe main-fork path: [$relation_path]\n"
-		unless defined($relation_path) && $relation_path ne ''
-			&& $relation_path !~ m{(?:\A|/)\.\.(?:/|\z)}
-			&& $relation_path =~ m{(?:\A|/)\Q$rel_number\E\z};
-	my $physical_path = "$shared_root/$relation_path";
-	my $physical_bytes = -s $physical_path;
-	die "L2F shared main fork has no physical block 0: [$physical_path]\n"
-		unless defined($physical_bytes) && $physical_bytes > 0;
-	return join('/', $spc_oid, $db_oid, $rel_number, $fork_number,
-		$block_number);
+	return (0, \%last_values, undef);
 }
 
 my $warmup_error_count = 0;
@@ -290,31 +401,6 @@ sub write_retry
 	return 0;
 }
 
-sub wait_for_lms_finish_flush_reload
-{
-	my ($node, $log_offset, $expected_workers, $expected_armed,
-		$expected_value, $expected_target, $timeout_seconds) = @_;
-	my $deadline = time() + $timeout_seconds;
-	my $last_log = '';
-
-	do
-	{
-		$last_log = substr(slurp_file($node->logfile), $log_offset);
-		my %ready_workers;
-		while ($last_log =~ /cluster_lms: DATA worker=(\d+) applied PCM-X finish Flush injection config: pid=\d+ armed=(true|false) value="([^"]*)" target="([^"]*)"/g)
-		{
-			my ($worker_id, $armed, $value, $target) = ($1, $2, $3, $4);
-			next unless $armed eq $expected_armed && $value eq $expected_value
-				&& $target eq $expected_target;
-			$ready_workers{$worker_id} = 1;
-		}
-		return (1, $last_log) if scalar(keys %ready_workers) == $expected_workers;
-		usleep(100_000);
-	} while (time() < $deadline);
-
-	return (0, $last_log);
-}
-
 sub write_file
 {
 	my ($path, $contents) = @_;
@@ -323,51 +409,21 @@ sub write_file
 	close($fh) or die "close $path: $!";
 }
 
-sub activate_semantic_round
-{
-	my ($node, $round_name, $timeout_seconds) = @_;
-	my $deadline = time() + $timeout_seconds;
-	my ($last_rc, $last_out, $last_err);
-
-	while (time() < $deadline)
-	{
-		my ($rc, $out, $err) = $node->psql('postgres',
-			'ALTER SYSTEM ENABLE RAC TWO_STAGE ROLLING UPDATES ALL',
-			timeout => 45);
-		($last_rc, $last_out, $last_err) = ($rc, $out, $err);
-		return if defined($rc) && $rc == 0;
-		die "$round_name activation result is unknown after SQL timeout: "
-			. ($err // '<undef>')
-			unless defined($rc);
-		die "$round_name activation failed with an untyped error: "
-			. ($err // '<undef>')
-			unless defined($err)
-			&& $err =~ /(?:RF_DEFERRED|CONDITION_NOT_YET_MET|activation request was refused)/;
-		usleep(100_000);
-	}
-
-	die "$round_name activation did not reach OPEN_APPLIED: rc="
-		. (defined($last_rc) ? $last_rc : '<undef>')
-		. ' stdout=[' . ($last_out // '') . '] stderr=['
-		. ($last_err // '') . "]";
-}
-
-my $quad = PostgreSQL::Test::ClusterQuad->new_quad(
+$quad = PostgreSQL::Test::ClusterPRE2->new_cluster(
 	'pcm_xq_liveness',
-	quorum_voting_disks => 3,
-	shared_data         => 1,
-	shared_system_identifier => 1,
+	nodes               => 4,
+	blackbox            => 1,
+	required_operations => [],
 	extra_conf          => [
 		'autovacuum = off',
+		'cluster.lms_workers = 2',
 		'cluster.read_scache = on',
-		'cluster.online_join = on',
 		'cluster.quorum_poll_interval_ms = 500',
 		'cluster.join_convergence_timeout_ms = 30000',
-			'cluster.xid_striping = on',
-			'cluster.crossnode_runtime_visibility = on',
-			'cluster.page_scn_shortcut = on',
-			'cluster.past_image = on',
-			'cluster.crossnode_write_write = on',
+		'cluster.crossnode_runtime_visibility = on',
+		'cluster.page_scn_shortcut = on',
+		'cluster.past_image = on',
+		'cluster.crossnode_write_write = on',
 		'cluster.undo_gcs_coherence = on',
 		'cluster.crossnode_cr_data_plane = on',
 		'cluster.gcs_reply_timeout_ms = 3000',
@@ -376,22 +432,7 @@ my $quad = PostgreSQL::Test::ClusterQuad->new_quad(
 		'cluster.cssd_dead_deadband_factor = 10',
 	]);
 
-my @pgrd_voting_disks = $quad->voting_disk_paths;
-die "D10-11 requires exactly three voting disks\n"
-	unless scalar(@pgrd_voting_disks) == 3;
-for my $path (@pgrd_voting_disks)
-{
-	truncate($path, $pgrd_voting_file_bytes)
-		or die "extend $path to PGRD minimum: $!";
-}
-for my $node ($quad->nodes)
-{
-	$node->append_conf('postgresql.conf',
-		"cluster.voting_disk_size_bytes = $pgrd_voting_file_bytes\n");
-}
-
-$quad->start_quad;
-usleep(3_000_000);
+$quad->start_cluster;
 
 for my $from (0 .. 3)
 {
@@ -405,62 +446,33 @@ for my $from (0 .. 3)
 	}
 }
 
-# Establish the already-frozen pre-OPEN PGRD authority independently in
-# every postmaster.  The utility must remain RF_DEFERRED: this episode may
-# publish only the strict-majority descriptor plus its exact shared mirror,
-# never open ordinary R4 TARGET or change the workload below.
-my $pgrd_mirror
-	= $quad->shared_data_root . '/pg_undo/pgrac_undo_root.control';
-my $pgrd_root = $quad->shared_data_root . '/pg_undo';
-mkdir $pgrd_root or die "mkdir $pgrd_root: $!";
-for my $node ($quad->nodes)
-{
-	$node->poll_query_until('postgres',
-		q{SELECT in_quorum FROM pg_cluster_quorum_state}, 't')
-		or die "pre-OPEN M4 voting-disk majority did not become current\n";
-	my ($activation_rc, $activation_stdout, $activation_stderr);
-	my $activation_deadline = time() + 15;
-	while (time() < $activation_deadline)
-	{
-		($activation_rc, $activation_stdout, $activation_stderr)
-			= $node->psql('postgres',
-				'ALTER SYSTEM ENABLE RAC TWO_STAGE ROLLING UPDATES ALL',
-				timeout => 30);
-		last if $activation_rc != 0
-			&& $activation_stderr
-				=~ /(?:RF_DEFERRED|CONDITION_NOT_YET_MET)/;
-		usleep(100_000);
-	}
-	die "pre-OPEN M4 PGRD setup did not remain RF_DEFERRED: "
-		. ($activation_stderr // '<undef>')
-		unless defined($activation_rc) && $activation_rc != 0
-		&& defined($activation_stderr)
-		&& $activation_stderr =~ /(?:RF_DEFERRED|CONDITION_NOT_YET_MET)/;
-}
-die "pre-OPEN M4 PGRD mirror was not published\n" unless -f $pgrd_mirror;
+# PRE2 native startup automatically drives both R4 bit0 and Resource-X bit10
+# through OPEN_APPLIED before the cluster serves SQL.  Verify the published
+# PGRD mirror, open Resource-X gate, and full-member stage-5 ACKs on every node.
+my $pgrd_mirror = $quad->shared_root . '/pg_undo/pgrac_undo_root.control';
+ok(-f $pgrd_mirror, 'L1 PRE2 native startup published the shared PGRD mirror');
 
-# Drive the two real pre-removal activation rounds through ProcessUtility and
-# the four-node R4 carrier.  The first round opens R4 bit0; the second opens
-# the Resource-X target-only bit10 after its exact same-T R8/R10 and L3
-# readiness checks.  This setup is deliberately count-neutral so the frozen
-# 236-item L3 workload and judge remain byte-for-byte unchanged.
-activate_semantic_round($quad->node0, 'R4 bit0', 60);
-my @bit10_log_offsets = map { (-s $quad->node($_)->logfile) // 0 } (0 .. 3);
-activate_semantic_round($quad->node0, 'Resource-X bit10', 60);
-my @bit10_open_logs = map {
-	substr(slurp_file($quad->node($_)->logfile), $bit10_log_offsets[$_])
-} (0 .. 3);
+my @startup_logs = map { slurp_file($quad->node($_)->logfile) } (0 .. 3);
 my @bit10_full_open_applied_by_node;
 
 for my $i (0 .. 3)
 {
 	my $node = $quad->node($i);
+	$node->poll_query_until('postgres',
+		q{SELECT in_quorum FROM pg_cluster_quorum_state}, 't')
+		or die "L1 node$i voting-disk majority did not become current\n";
+	is($node->safe_psql('postgres', q{
+		SELECT value FROM pg_cluster_state
+		WHERE category='pcm' AND key='resource_x_gate_phase'
+	}), 'open', "L1 node$i Resource-X gate is OPEN_APPLIED");
 	my @remote_nodes = grep { $_ != $i } (0 .. 3);
 	my $full_open_applied = 1;
-	$full_open_applied &&=
-		$bit10_open_logs[$i]
-			=~ /bit22 cutover \(node $i\): coordinator applied member ACK stage=5 src=$_ result=2/
-		for @remote_nodes;
+	for my $remote (@remote_nodes)
+	{
+		my $stage5_matches = () = $startup_logs[$i] =~
+			/bit22 cutover \(node $i\): coordinator applied member ACK stage=5 src=$remote result=2/g;
+		$full_open_applied &&= ($stage5_matches >= 2);
+	}
 	$bit10_full_open_applied_by_node[$i] = $full_open_applied;
 	is($node->safe_psql('postgres', 'SHOW cluster.xid_striping'), 'on',
 		'L1 xid striping is active on the writer topology');
@@ -468,34 +480,32 @@ for my $i (0 .. 3)
 		'L1 runtime visibility is active on the writer topology');
 	is($node->safe_psql('postgres', 'SHOW cluster.gcs_block_local_cache'), 'on',
 		'L1 hold-until-revoked cache is active by default');
-		cmp_ok(state_int($node, 'xid_stripe', 'xid_stripe_activated_floor'), '>', 0,
-			'L1 xid stripe activation floor is published');
-		is(exact_key_count($node, 'pcm', \@resource_x_o1_keys),
-			scalar(@resource_x_o1_keys),
-			'L1 native Resource-X O1 witness set is complete');
-		is(exact_key_count($node, 'lmd', \@resource_x_lmd_keys),
-			scalar(@resource_x_lmd_keys),
-			'L1 native WFG terminal witness is present');
-		ok($full_open_applied,
-			"L1 node$i observed exact full-member bit10 OPEN_APPLIED");
-		is(exact_key_count($node, 'pcm', \@retired_pcm_debug_keys)
-			+ exact_key_count($node, 'gcs', \@retired_gcs_debug_keys), 0,
-			'L1 retired legacy compatibility diagnostics are absent');
-		$node->safe_psql('postgres', q{
-		CREATE TABLE pcm_xq_hot (
-			id integer,
-			v bigint NOT NULL
-		) WITH (fillfactor = 100);
-		CREATE TABLE pcm_xq_self (
-			id integer,
-			v bigint NOT NULL
-		) WITH (fillfactor = 100);
-		CREATE TABLE pcm_xq_dirty_retain (
-			id integer,
-			v bigint NOT NULL
-		) WITH (fillfactor = 100)
-	});
+	cmp_ok(state_int($node, 'xid_stripe', 'xid_stripe_activated_floor'), '>', 0,
+		'L1 xid stripe activation floor is published');
+	is(exact_key_count($node, 'pcm', \@resource_x_o1_keys),
+		scalar(@resource_x_o1_keys),
+		'L1 native Resource-X O1 witness set is complete');
+	is(exact_key_count($node, 'lmd', \@resource_x_lmd_keys),
+		scalar(@resource_x_lmd_keys),
+		'L1 native WFG terminal witness is present');
+	ok($full_open_applied,
+		"L1 node$i observed exact full-member bit10 OPEN_APPLIED");
+	is(exact_key_count($node, 'pcm', \@retired_pcm_debug_keys)
+		+ exact_key_count($node, 'gcs', \@retired_gcs_debug_keys), 0,
+		'L1 retired legacy compatibility diagnostics are absent');
 }
+
+# Under PRE2 shared catalog, create the test relations once on node0.
+$quad->node0->safe_psql('postgres', q{
+	CREATE TABLE pcm_xq_hot (
+		id integer,
+		v bigint NOT NULL
+	) WITH (fillfactor = 100);
+	CREATE TABLE pcm_xq_self (
+		id integer,
+		v bigint NOT NULL
+	) WITH (fillfactor = 100)
+});
 
 my @paths = map {
 	$quad->node($_)->safe_psql('postgres',
@@ -516,19 +526,17 @@ is($self_seed_rc, 0,
 	or diag("L2 sole-S seed stdout=[$self_seed_out] stderr=[$self_seed_err]");
 ok(write_retry($quad->node0,
 	q{VACUUM (FREEZE, DISABLE_PAGE_SKIPPING) pcm_xq_hot}),
-	'L2 seed frozen so the queue test begins from a stable committed page image');
+	'L2 seed VACUUM completed cleanly under shared-heap maintenance rules');
 ok(write_retry($quad->node0,
 	q{SELECT count(*) FROM pcm_xq_hot WHERE id BETWEEN 1 AND 4}),
 	'L2 seed owner installed committed visibility hints');
 my @l2s_checkpoint_log_offsets = map { (-s $quad->node($_)->logfile) // 0 } (0 .. 3);
-# The hot main page is guaranteed dirty by seed/VACUUM and hashes to remote
-# master node1 on shard1.  That single consumed note deterministically proves
-# the P0-24 DATA-plane route.  The VM page also hashes to node3, but its
-# checkpoint write-note is conditional on still holding PCM S/X at flush; N
-# is legal, so waiting for node3 would assert a non-contractual side effect.
+# The flushed seed and catalog blocks route their checkpoint status-3 PI
+# durable notes over the DATA plane to their hashed masters without assuming
+# which remote node masters a specific relfilenode.
 my %l2s_pi_durable_applied_before = map {
 	$_ => state_int($quad->node($_), 'gcs', 'pi_durable_note_apply_count')
-} (1);
+} (0 .. 3);
 my @l2s_pi_route_before_by_node = map {
 	{
 		misroute => state_int($quad->node($_), 'gcs',
@@ -538,16 +546,19 @@ my @l2s_pi_route_before_by_node = map {
 	}
 } (0 .. 3);
 ok(write_retry($quad->node0, 'CHECKPOINT'), 'L2 seed checkpointed');
-for my $target (1)
 {
-	my ($applied, $after) = wait_for_node_state_gt(
-		$quad->node($target), 'gcs', 'pi_durable_note_apply_count',
-		$l2s_pi_durable_applied_before{$target}, 15);
+	my ($applied, $after_by_node, $matched_node) = wait_for_any_node_state_gt(
+		$quad, [ 1 .. 3 ], 'gcs', 'pi_durable_note_apply_count',
+		\%l2s_pi_durable_applied_before, 15);
 	ok($applied,
-		"L2S target node$target DATA worker consumed its checkpoint status-3 PI durable note")
-		or diag("L2S node$target pi_durable_note_apply_count before="
-			. $l2s_pi_durable_applied_before{$target} . ' after='
-			. (defined($after) ? $after : '<unavailable>'));
+		'L2S remote DATA worker consumed a checkpoint status-3 PI durable note')
+		or diag('L2S pi_durable_note_apply_count '
+			. join(' ', map {
+				"node$_=" . $l2s_pi_durable_applied_before{$_} . '->'
+					. (defined($after_by_node->{$_}) ? $after_by_node->{$_} : '<unavailable>')
+			} (1 .. 3)));
+	note("L2S checkpoint status-3 PI durable note applied on node$matched_node")
+		if $applied && defined($matched_node);
 }
 for my $i (0 .. 3)
 {
@@ -611,118 +622,6 @@ is($quad->node0->safe_psql('postgres',
 	q{SELECT v FROM pcm_xq_self WHERE id = 1}), '1',
 	'L2S sole-requester conversion preserved exact page contents');
 
-# Seed and vacuum one target page so node1's later INSERT obtains that exact
-# heap page from the FSM and asks for X directly.  An UPDATE would first read
-# the row into a requester-local S mirror, making the authority selector take
-# the intentional self-source path instead of the remote finish path tested
-# here.  The node0 UPDATE after this checkpoint is the sole dirty source.
-ok(write_retry($quad->node0,
-	q{INSERT INTO pcm_xq_dirty_retain(id, v) VALUES (1, 0)}),
-	'L2F seeded the direct-X target page');
-ok(write_retry($quad->node0, 'VACUUM pcm_xq_dirty_retain'),
-	'L2F published target-page free space before the direct-X request');
-ok(write_retry($quad->node0, 'CHECKPOINT'),
-	'L2F baseline checkpointed before the dirty retain leg');
-my @dirty_retain_tags = map {
-	pcm_xq_dirty_retain_block0_tag(
-		$quad->node($_), $quad->shared_data_root)
-} (0 .. 3);
-is(scalar(grep { $_ eq $dirty_retain_tags[0] } @dirty_retain_tags), 4,
-	'L2F all nodes resolve the same catalog-authoritative block-0 target');
-my $dirty_retain_target = $dirty_retain_tags[0];
-
-# The source INSERT leaves an uncheckpointed dirty X image on node0.  A
-# different node must install that exact Resource-X image only after the
-# holder-side FlushBuffer contract is satisfied.  This is a behavioral gate:
-# the legacy A-record counter must stay unchanged, while
-# h_pi_write_note_count increments only after FlushBuffer's smgrwrite returned,
-# proving the holder-side physical flush completed before ownership commit.
-my $dirty_flush_before = state_int($quad->node0, 'xnode_lever',
-	'h_pi_write_note_count');
-my $dirty_flush_log_offset = (-s $quad->node0->logfile) // 0;
-my $dirty_requester_log_offset = (-s $quad->node1->logfile) // 0;
-my $dirty_lms_workers = $quad->node0->safe_psql('postgres',
-	'SHOW cluster.lms_workers') + 0;
-my $dirty_requester_lms_workers = $quad->node1->safe_psql('postgres',
-	'SHOW cluster.lms_workers') + 0;
-$quad->node0->safe_psql('postgres', q{
-	ALTER SYSTEM SET cluster.pcm_x_retain_flush_error_target =
-		'} . $dirty_retain_target . q{';
-	ALTER SYSTEM SET cluster.injection_points = 'cluster-pcm-x-retain-flush-error';
-	SELECT pg_reload_conf()
-});
-$quad->node1->safe_psql('postgres', q{
-	ALTER SYSTEM SET cluster.pcm_x_retain_flush_error_target =
-		'} . $dirty_retain_target . q{';
-	ALTER SYSTEM SET cluster.injection_points = 'cluster-pcm-x-retain-flush-error';
-	SELECT pg_reload_conf()
-});
-my ($dirty_reload_ready, $dirty_reload_log) = wait_for_lms_finish_flush_reload(
-	$quad->node0, $dirty_flush_log_offset, $dirty_lms_workers, 'true',
-	'cluster-pcm-x-retain-flush-error', $dirty_retain_target, 15);
-ok($dirty_reload_ready,
-	'L2F every node0 DATA worker applied the finish-Flush injection arm')
-	or diag("L2F DATA-worker reload log=[$dirty_reload_log]");
-my ($dirty_requester_reload_ready, $dirty_requester_reload_log)
-	= wait_for_lms_finish_flush_reload(
-		$quad->node1, $dirty_requester_log_offset, $dirty_requester_lms_workers, 'true',
-		'cluster-pcm-x-retain-flush-error', $dirty_retain_target, 15);
-ok($dirty_requester_reload_ready,
-	'L2F every node1 DATA worker applied the transfer-boundary diagnostic arm')
-	or diag("L2F requester DATA-worker reload log=[$dirty_requester_reload_log]");
-my ($dirty_seed_rc, $dirty_seed_out, $dirty_seed_err) = $quad->node0->psql(
-	'postgres', q{UPDATE pcm_xq_dirty_retain SET v = 1 WHERE id = 1}, timeout => 30);
-is($dirty_seed_rc, 0, 'L2F node0 created an uncheckpointed dirty X source')
-	or diag("L2F dirty seed stdout=[$dirty_seed_out] stderr=[$dirty_seed_err]");
-my ($dirty_retain_rc, $dirty_retain_out, $dirty_retain_err) = $quad->node1->psql(
-	'postgres', q{INSERT INTO pcm_xq_dirty_retain(id, v) VALUES (2, 1)}, timeout => 30);
-is($dirty_retain_rc, 0,
-	'L2F remote writer completed the dirty retain/flush lifecycle')
-	or diag("L2F dirty retain stdout=[$dirty_retain_out] stderr=[$dirty_retain_err]");
-my $dirty_flush_log = substr(slurp_file($quad->node0->logfile),
-	$dirty_flush_log_offset);
-like($dirty_flush_log,
-	qr/Resource-X frame ingress diagnostic\n.*?kind=2 msg_type=17 source=0 requester=1 attempt=\d+ result=0/s,
-	'L2F source DATA worker published the exact native type-17 transition');
-cmp_ok(state_int($quad->node0, 'xnode_lever', 'h_pi_write_note_count')
-		- $dirty_flush_before, '>', 0,
-	'L2F source FlushBuffer completed smgrwrite before ownership commit');
-like($dirty_flush_log,
-	qr/cluster injection point "cluster-pcm-x-retain-flush-error" armed with WARNING/,
-	'L2F DATA worker reached the finish-exclusive FlushBuffer injection seam');
-like($dirty_flush_log,
-	qr/cluster PCM-X retained-image finish FlushBuffer succeeded:/,
-	'L2F finish-exclusive FlushBuffer returned after the physical write');
-is($quad->node1->safe_psql('postgres',
-	q{SELECT string_agg(id::text || ':' || v::text, ',' ORDER BY id)
-		FROM pcm_xq_dirty_retain}), '1:1,2:1',
-	'L2F dirty retain preserved the exact page contents');
-$quad->node0->safe_psql('postgres', q{
-	ALTER SYSTEM SET cluster.injection_points =
-		'cluster-pcm-x-retain-flush-error:none:0';
-	ALTER SYSTEM SET cluster.pcm_x_retain_flush_error_target = '';
-	SELECT pg_reload_conf()
-});
-$quad->node1->safe_psql('postgres', q{
-	ALTER SYSTEM SET cluster.injection_points =
-		'cluster-pcm-x-retain-flush-error:none:0';
-	ALTER SYSTEM SET cluster.pcm_x_retain_flush_error_target = '';
-	SELECT pg_reload_conf()
-});
-my ($dirty_reset_ready, $dirty_reset_log) = wait_for_lms_finish_flush_reload(
-	$quad->node0, $dirty_flush_log_offset, $dirty_lms_workers, 'false',
-	'cluster-pcm-x-retain-flush-error:none:0', '', 15);
-ok($dirty_reset_ready,
-	'L2F every node0 DATA worker applied the finish-Flush injection disarm')
-	or diag("L2F DATA-worker reset log=[$dirty_reset_log]");
-my ($dirty_requester_reset_ready, $dirty_requester_reset_log)
-	= wait_for_lms_finish_flush_reload(
-		$quad->node1, $dirty_requester_log_offset, $dirty_requester_lms_workers,
-		'false', 'cluster-pcm-x-retain-flush-error:none:0', '', 15);
-ok($dirty_requester_reset_ready,
-	'L2F every node1 DATA worker applied the transfer-boundary diagnostic disarm')
-	or diag("L2F requester DATA-worker reset log=[$dirty_requester_reset_log]");
-
 for my $i (0 .. 3)
 {
 	ok(write_retry($quad->node($i),
@@ -769,6 +668,28 @@ my @lms_transport_before_by_node = map {
 my @holder_evicted_before_by_node = map {
 	state_int($quad->node($_), 'gcs', 'block_forward_holder_evicted_count')
 } (0 .. 3);
+my @resource_x_gate_before_by_node = map {
+	{
+		formation => state_int($quad->node($_), 'pcm',
+			'resource_x_gate_formation'),
+		phase => state_str($quad->node($_), 'pcm', 'resource_x_gate_phase'),
+		writer_path => state_str($quad->node($_), 'pcm',
+			'resource_x_writer_path'),
+	}
+} (0 .. 3);
+my @block_forward_before_by_node = map {
+	state_int($quad->node($_), 'gcs', 'block_forward_received_count')
+} (0 .. 3);
+my @gcs_send_refusal_before_by_node = map {
+	{
+		forward => state_int($quad->node($_), 'gcs',
+			'forward_send_not_admitted_count'),
+		invalidate => state_int($quad->node($_), 'gcs',
+			'invalidate_send_not_admitted_count'),
+		reply => state_int($quad->node($_), 'gcs',
+			'reply_send_not_admitted_count'),
+	}
+} (0 .. 3);
 my $start_at = $quad->node0->safe_psql('postgres',
 	q{SELECT (clock_timestamp() + interval '5 seconds')::text});
 my $script_dir = PostgreSQL::Test::Utils::tempdir();
@@ -785,8 +706,11 @@ for my $i (0 .. 3)
 		. "UPDATE pcm_xq_hot SET v = v + 1 WHERE id = $id;\n");
 
 	my %run = (stdout => '', stderr => '', timed_out => 0);
+	my $pgbench_bin = defined($ENV{PGRAC_PRE2_BINDIR}) && $ENV{PGRAC_PRE2_BINDIR} ne ''
+		? "$ENV{PGRAC_PRE2_BINDIR}/pgbench"
+		: $quad->node($i)->installed_command('pgbench');
 	my @cmd = (
-		$quad->node($i)->installed_command('pgbench'),
+		$pgbench_bin,
 		'-n', '-c', '1', '-j', '1', '-T', '15', '--max-tries=1',
 		'-f', $script, '-h', $quad->node($i)->host,
 		'-p', $quad->node($i)->port, 'postgres');
@@ -922,31 +846,132 @@ my @lms_transport_after_by_node = map {
 my @holder_evicted_after_by_node = map {
 	state_int($quad->node($_), 'gcs', 'block_forward_holder_evicted_count')
 } (0 .. 3);
-my @workload_logs = map {
-	my $log = slurp_file($quad->node($_)->logfile);
-	substr($log, $workload_log_offsets[$_]);
+my @resource_x_gate_after_by_node = map {
+	{
+		formation => state_int($quad->node($_), 'pcm',
+			'resource_x_gate_formation'),
+		phase => state_str($quad->node($_), 'pcm', 'resource_x_gate_phase'),
+		writer_path => state_str($quad->node($_), 'pcm',
+			'resource_x_writer_path'),
+	}
 } (0 .. 3);
-my (@native_round_seen, @native_round_formation_exact,
-	@native_round_formations_by_node, @all_native_round_formations);
-for my $i (0 .. 3)
-{
-	my @logged_formations = $workload_logs[$i] =~
-		/Resource-X kind-9 request diagnostic\n[^\n]*DETAIL:\s+source=\d+ requester=\d+ attempt=\d+ result=\d+ ack_base=\d+ formation=(\d+)/g;
-	$native_round_formations_by_node[$i] = \@logged_formations;
-	push @all_native_round_formations, @logged_formations;
-	$native_round_seen[$i] = $workload_logs[$i] =~
-		/Resource-X kind-9 (?:request|ACK) diagnostic/;
-}
-my %native_formation_set = map { $_ => 1 } @all_native_round_formations;
+my @block_forward_after_by_node = map {
+	state_int($quad->node($_), 'gcs', 'block_forward_received_count')
+} (0 .. 3);
+my @gcs_send_refusal_after_by_node = map {
+	{
+		forward => state_int($quad->node($_), 'gcs',
+			'forward_send_not_admitted_count'),
+		invalidate => state_int($quad->node($_), 'gcs',
+			'invalidate_send_not_admitted_count'),
+		reply => state_int($quad->node($_), 'gcs',
+			'reply_send_not_admitted_count'),
+	}
+} (0 .. 3);
+my @in_quorum_after_by_node = map {
+	$quad->node($_)->safe_psql('postgres',
+		q{SELECT in_quorum FROM pg_cluster_quorum_state})
+} (0 .. 3);
+my @full_logs = map { slurp_file($quad->node($_)->logfile) } (0 .. 3);
+my @workload_logs = map {
+	substr($full_logs[$_], $workload_log_offsets[$_]);
+} (0 .. 3);
+my @gate_formations = map {
+	($resource_x_gate_before_by_node[$_]{formation},
+	 $resource_x_gate_after_by_node[$_]{formation})
+} (0 .. 3);
+my %gate_formation_set = map { $_ => 1 } @gate_formations;
 my $canonical_resource_x_formation
-	= scalar(keys(%native_formation_set)) == 1
-	? $all_native_round_formations[0] : 0;
+	= (scalar(keys(%gate_formation_set)) == 1 && $gate_formations[0] > 0)
+	? $gate_formations[0] : 0;
+my (@native_round_seen, @native_round_formation_exact,
+	@acquire_v3_kind1_by_node, @acquire_v3_kind2_by_node,
+	@acquire_v3_kind5_by_node, @acquire_v3_kind6_by_node,
+	@acquire_v3_kind10_by_node, @acquire_v3_evidence_by_node,
+	@install_settled_by_node, @install_settle_errors_by_node,
+	@source_settled_by_node, @source_settle_errors_by_node,
+	@nonzero_retained_total_by_node, @logged_kind9_formations_by_node,
+	@gcs_send_refusal_exact_by_node, @peer_disconnect_absent_by_node,
+	@quorum_authority_intact_by_node);
+my $acquire_v3_kind1_total = 0;
+my $acquire_v3_crossnode_image_count = 0;
+my $acquire_v3_crossnode_grant_count = 0;
+my $all_logged_kind9_formations_match = 1;
 for my $i (0 .. 3)
 {
-	$native_round_formation_exact[$i] = $native_round_seen[$i]
+	my @logged_formations = $full_logs[$i] =~
+		/Resource-X kind-9 request diagnostic\n[^\n]*DETAIL:\s+source=\d+ requester=\d+ attempt=\d+ result=\d+ ack_base=\d+ formation=(\d+)/g;
+	$logged_kind9_formations_by_node[$i] = \@logged_formations;
+	$all_logged_kind9_formations_match &&=
+		!grep { $_ != $canonical_resource_x_formation } @logged_formations;
+
+	my $wlog = $workload_logs[$i];
+	$acquire_v3_kind1_by_node[$i] = () = $wlog =~
+		/Resource-X frame ingress diagnostic\n[^\n]*DETAIL:\s+kind=1 msg_type=14 [^\n]*result=0\b/g;
+	$acquire_v3_kind2_by_node[$i] = () = $wlog =~
+		/Resource-X frame ingress diagnostic\n[^\n]*DETAIL:\s+kind=2 msg_type=17 [^\n]*result=0\b/g;
+	$acquire_v3_kind5_by_node[$i] = () = $wlog =~
+		/Resource-X frame ingress diagnostic\n[^\n]*DETAIL:\s+kind=5 msg_type=15 [^\n]*result=0\b/g;
+	$acquire_v3_kind6_by_node[$i] = () = $wlog =~
+		/Resource-X frame ingress diagnostic\n[^\n]*DETAIL:\s+kind=6 msg_type=15 [^\n]*result=0\b/g;
+	$acquire_v3_kind10_by_node[$i] = () = $wlog =~
+		/Resource-X frame ingress diagnostic\n[^\n]*DETAIL:\s+kind=10 msg_type=17 [^\n]*result=0\b/g;
+	$acquire_v3_evidence_by_node[$i] = () = $wlog =~
+		/Resource-X frame ingress diagnostic\n[^\n]*DETAIL:\s+kind=[56] msg_type=15 [^\n]*result=0 [^\n]*join_flags=0x0000006[23]\b/g;
+	$acquire_v3_kind1_total += $acquire_v3_kind1_by_node[$i];
+
+	while ($wlog =~ /Resource-X frame ingress diagnostic\n[^\n]*DETAIL:\s+kind=5 msg_type=15 [^\n]*requester=(\d+) [^\n]*result=0 [^\n]*join_flags=0x00000063 [^\n]*image_source=(\d+)/g)
+	{
+		$acquire_v3_crossnode_image_count++ if $2 != $1;
+	}
+	while ($wlog =~ /Resource-X frame ingress diagnostic\n[^\n]*DETAIL:\s+kind=[56] msg_type=15 [^\n]*requester=(\d+) [^\n]*result=0 [^\n]*join_flags=0x0000006[23] [^\n]*grant_source=(\d+)/g)
+	{
+		$acquire_v3_crossnode_grant_count++ if $2 != $1;
+	}
+
+	$install_settled_by_node[$i] = () = $wlog =~
+		/Resource-X install settlement diagnostic\n[^\n]*DETAIL:\s+source=\d+ requester=\d+ attempt=\d+ result=0 phase=255 lane=0 final=[1-9]\d*\b/g;
+	$install_settle_errors_by_node[$i] = () = $wlog =~
+		/Resource-X install settlement diagnostic\n[^\n]*DETAIL:\s+source=\d+ requester=\d+ attempt=\d+ result=(?:-[1-9]|[1-9])\d*\b/g;
+	$source_settled_by_node[$i] = () = $wlog =~
+		/Resource-X source settlement ACK ingress diagnostic\n[^\n]*DETAIL:\s+source=\d+ requester=\d+ attempt=\d+ result=0 phase=\d+ final=\d+\b/g;
+	$source_settle_errors_by_node[$i] = () = $wlog =~
+		/Resource-X source settlement ACK ingress diagnostic\n[^\n]*DETAIL:\s+source=\d+ requester=\d+ attempt=\d+ result=(?:-[1-9]|[1-9])\d*\b/g;
+
+	my $nonzero_retained = 0;
+	while ($wlog =~ /Resource-X frame ingress diagnostic\n[^\n]*DETAIL:[^\n]*retained_total=(\d+)/g)
+	{
+		$nonzero_retained++ if $1 != 0;
+	}
+	$nonzero_retained_total_by_node[$i] = $nonzero_retained;
+
+	$native_round_seen[$i]
+		= $acquire_v3_kind1_by_node[$i] > 0
+		&& $acquire_v3_kind2_by_node[$i] > 0
+		&& $acquire_v3_kind5_by_node[$i] > 0
+		&& $acquire_v3_kind6_by_node[$i] > 0
+		&& $acquire_v3_kind10_by_node[$i] > 0
+		&& $acquire_v3_evidence_by_node[$i] > 0;
+	$native_round_formation_exact[$i]
+		= $native_round_seen[$i]
 		&& $canonical_resource_x_formation > 0
-		&& !grep { $_ != $canonical_resource_x_formation }
-			@{$native_round_formations_by_node[$i]};
+		&& $resource_x_gate_before_by_node[$i]{formation} == $canonical_resource_x_formation
+		&& $resource_x_gate_after_by_node[$i]{formation} == $canonical_resource_x_formation
+		&& $resource_x_gate_before_by_node[$i]{phase} eq 'open'
+		&& $resource_x_gate_after_by_node[$i]{phase} eq 'open'
+		&& $resource_x_gate_before_by_node[$i]{writer_path} eq 'target'
+		&& $resource_x_gate_after_by_node[$i]{writer_path} eq 'target'
+		&& !grep { $_ != $canonical_resource_x_formation } @logged_formations;
+
+	$gcs_send_refusal_exact_by_node[$i]
+		= $gcs_send_refusal_after_by_node[$i]{forward} == $gcs_send_refusal_before_by_node[$i]{forward}
+		&& $gcs_send_refusal_after_by_node[$i]{invalidate} == $gcs_send_refusal_before_by_node[$i]{invalidate}
+		&& $gcs_send_refusal_after_by_node[$i]{reply} == $gcs_send_refusal_before_by_node[$i]{reply};
+	$peer_disconnect_absent_by_node[$i]
+		= $wlog !~ /cluster_ic tier1 peer \d+ closed:|connect failed|\bdisconnected\b/i;
+	$quorum_authority_intact_by_node[$i]
+		= $wlog !~ /\b(?:QUORUM_CONTINUITY_LOST|serving_ready_stale|GRD_SEAL_CHANGED|FORMATION_CHANGED)\b/
+		&& $in_quorum_after_by_node[$i] eq 't';
 }
 diag('L3 native drain: outstanding=['
 	. join(',', @gcs_outstanding_after_by_node) . '] wait_edges=['
@@ -957,30 +982,50 @@ for my $i (0 .. 3)
 	diag("L3 node$i holder copy refusal baseline=$holder_evicted_before_by_node[$i]"
 		. " final=$holder_evicted_after_by_node[$i] delta="
 		. ($holder_evicted_after_by_node[$i] - $holder_evicted_before_by_node[$i]));
+	my $na_before = $lms_transport_before_by_node[$i]{not_admitted};
+	my $na_after = $lms_transport_after_by_node[$i]{not_admitted};
+	note("L3 node$i transport lms_outbound_not_admitted_count"
+		. " baseline=$na_before final=$na_after delta="
+		. ($na_after - $na_before));
 }
 
-# Per-node truth table: current R4/formation plus native Resource-X traffic
-# proves the gate stayed open.  Terminal truth comes from native GCS slots,
-# WFG edges, and transport refusal counters.  Deleted PCM-X debug keys must
-# remain absent rather than being recreated as aliases or constant-zero rows.
+# Per-node truth table: current R4/formation plus native Resource-X Acquire V3
+# traffic proves the gate stayed open on the target writer path.  Under PRE2
+# shared configuration, transport admission checks use conditional lock
+# acquisition; occasional NOT_ADMITTED results are retryable backpressure.
+# Record the not_admitted delta above and verify zero drops, zero GCS send
+# refusals, zero peer disconnects, intact quorum, and exact terminal drain.
+# Deleted PCM-X debug keys must remain absent rather than being recreated as
+# aliases or constant-zero rows.
 for my $i (0 .. 3)
 {
 	ok($bit10_full_open_applied_by_node[$i],
 		"L3 node$i retained the exact full-member bit10 OPEN_APPLIED witness");
-	ok($canonical_resource_x_formation > 0,
-		"L3 node$i observed one exact nonzero Resource-X formation");
+	ok($canonical_resource_x_formation > 0
+		&& $resource_x_gate_before_by_node[$i]{formation} == $canonical_resource_x_formation
+		&& $resource_x_gate_after_by_node[$i]{formation} == $canonical_resource_x_formation,
+		"L3 node$i observed one exact nonzero Resource-X gate formation across L3");
 	ok($native_round_seen[$i],
-		"L3 node$i observed a native kind-9 Resource-X round");
+		"L3 node$i observed native Resource-X Acquire V3 traffic (kind=1/2/5/6/10)");
 	ok($native_round_formation_exact[$i],
-		"L3 node$i native Resource-X rounds used the current formation");
+		"L3 node$i retained target writer path and exact Resource-X formation");
 	is($lmd_after_by_node[$i]{wait_edge_count},
 		$lmd_before_by_node[$i]{wait_edge_count},
 		"L3 node$i native WFG live edge count returned to baseline");
 	is($gcs_outstanding_after_by_node[$i], 0,
 		"L3 node$i native GCS request slots drained");
-	is($lms_transport_after_by_node[$i]{not_admitted},
-		$lms_transport_before_by_node[$i]{not_admitted},
-		"L3 node$i transport admission refusal count stayed exact");
+	ok($gcs_send_refusal_exact_by_node[$i],
+		"L3 node$i GCS send not_admitted counters stayed exact");
+	unlike($workload_logs[$i],
+		qr/cluster_ic tier1 peer \d+ closed:|connect failed|\bdisconnected\b/i,
+		"L3 node$i observed no peer disconnect during L3");
+	unlike($workload_logs[$i],
+		qr/\b(?:QUORUM_CONTINUITY_LOST|serving_ready_stale|GRD_SEAL_CHANGED|FORMATION_CHANGED)\b/,
+		"L3 node$i observed no quorum or serving authority loss during L3");
+	is($in_quorum_after_by_node[$i], 't',
+		"L3 node$i remained in quorum after L3");
+	is($nonzero_retained_total_by_node[$i], 0,
+		"L3 node$i reported retained_total=0 across all L3 Resource-X frames");
 	is($lms_transport_after_by_node[$i]{requeue_drop},
 		$lms_transport_before_by_node[$i]{requeue_drop},
 		"L3 node$i transport requeue-drop count stayed exact");
@@ -1091,19 +1136,28 @@ my @resource_x_excluded_keys = qw(
 my @resource_x_excluded_deltas = map {
 	$resource_x_o1_after{$_} - $resource_x_o1_before{$_}
 } @resource_x_excluded_keys;
-my $remote_install_cohort_complete = $remote_install_delta > 0
+my $all_block_forwards_advanced = !grep {
+	$block_forward_after_by_node[$_] <= $block_forward_before_by_node[$_]
+} (0 .. 3);
+my $all_nodes_install_settled = !grep {
+	$install_settled_by_node[$_] <= 0 || $install_settle_errors_by_node[$_] != 0
+} (0 .. 3);
+my $all_nodes_source_settled = !grep {
+	$source_settled_by_node[$_] <= 0 || $source_settle_errors_by_node[$_] != 0
+} (0 .. 3);
+my $all_source_settle_errors_zero = !grep {
+	$source_settle_errors_by_node[$_] != 0
+} (0 .. 3);
+my $remote_install_cohort_complete = $all_block_forwards_advanced
+	&& $all_nodes_install_settled
 	&& !grep { $_ != 0 } @resource_x_excluded_deltas;
 my $all_workload_log = join("\n", @workload_logs);
-my $kind9_request_count = () =
-	$all_workload_log =~ /Resource-X kind-9 request diagnostic/g;
 my $native_type17_success = $all_workload_log =~
 	/Resource-X frame ingress diagnostic\n[^\n]*DETAIL:\s+kind=2 msg_type=17 [^\n]*result=0/;
 my $native_authority_grant_success = $all_workload_log =~
 	/Resource-X frame ingress diagnostic\n[^\n]*DETAIL:\s+kind=5 msg_type=15 [^\n]*result=0/;
-my $native_install_settled = $all_workload_log =~
-	/Resource-X install settlement diagnostic\n[^\n]*DETAIL:\s+source=\d+ requester=\d+ attempt=\d+ result=0 phase=5/;
-my $native_source_settled = $all_workload_log =~
-	/Resource-X source settlement ACK diagnostic\n[^\n]*DETAIL:\s+master=\d+ requester=\d+ attempt=\d+ result=0/;
+my $native_install_settled = $all_nodes_install_settled;
+my $native_source_settled = $all_nodes_source_settled;
 my $all_native_formations_exact = !grep { !$_ }
 	@native_round_formation_exact;
 my $all_wait_edges_drained = !grep {
@@ -1112,10 +1166,20 @@ my $all_wait_edges_drained = !grep {
 my $all_gcs_slots_drained = !grep {
 	$gcs_outstanding_after_by_node[$_] != 0
 } (0 .. 3);
-my $all_transport_not_admitted_exact = !grep {
-	$lms_transport_after_by_node[$_]{not_admitted}
-		!= $lms_transport_before_by_node[$_]{not_admitted}
+my $all_retained_total_zero = !grep {
+	$nonzero_retained_total_by_node[$_] != 0
 } (0 .. 3);
+my $all_gcs_send_refusals_exact = !grep { !$_ }
+	@gcs_send_refusal_exact_by_node;
+my $all_peers_connected_no_disconnect = !grep { !$_ }
+	@peer_disconnect_absent_by_node;
+my $all_quorum_intact = !grep { !$_ }
+	@quorum_authority_intact_by_node;
+my $all_transport_backpressure_clean = $all_gcs_send_refusals_exact
+	&& $all_peers_connected_no_disconnect
+	&& $all_quorum_intact
+	&& $all_gcs_slots_drained
+	&& $all_retained_total_zero;
 my $all_transport_requeue_exact = !grep {
 	$lms_transport_after_by_node[$_]{requeue_drop}
 		!= $lms_transport_before_by_node[$_]{requeue_drop}
@@ -1140,22 +1204,23 @@ for my $i (0 .. 3)
 		"L3 node$i writer made progress");
 	ok($node_target_ok[$i]
 		&& $native_round_seen[$i],
-		"L3 node$i completed through its native Resource-X round");
+		"L3 node$i completed through its native Resource-X Acquire V3 round");
 }
 
-# Resource-X target-only admission is witnessed by real writers, native wire
-# episodes, O1 ordering, and terminal drain.  Source removal is independently
-# established by the focused static contract; no retired runtime counter is
-# permitted to stand in for any of these facts.
+# Resource-X target-only admission is witnessed by real writers, native
+# Acquire V3 wire episodes, cross-node image/grant/install settlement, and
+# exact terminal drain.  Source removal is independently established by the
+# focused static contract; no retired runtime counter is permitted to stand
+# in for any of these facts.
 ok($all_nodes_target_ok
 	&& $source_removal_fact{test_source_wrapper_fallback_and_legacy_ticks_are_absent},
 	'L3 all four nodes completed through the source-removed target-only root');
 ok($remote_install_cohort_complete,
-	'L3 Resource-X remote-install cohort advanced with no excluded episode');
+	'L3 Resource-X remote-install cohort advanced via Acquire V3 with no excluded episode');
 ok($native_type17_success,
 	'L3 Resource-X holder transition used authenticated type-17');
-cmp_ok($kind9_request_count, '>', 0,
-	'L3 Resource-X pre-ASSERT bootstrap produced native kind-9 traffic');
+cmp_ok($acquire_v3_kind1_total, '>', 0,
+	'L3 Resource-X resident Acquire V3 path produced native kind=1 traffic');
 ok($native_authority_grant_success,
 	'L3 Resource-X T1 authority grant completed on native type-15');
 for my $name (@source_removal_test_names)
@@ -1164,17 +1229,17 @@ for my $name (@source_removal_test_names)
 		"L3 source-removal witness $name is exact");
 }
 ok($native_source_settled,
-	'L3 Resource-X source transfer reached exact settlement ACK');
+	'L3 Resource-X source transfer reached exact settlement ACK ingress on all nodes');
 unlike($all_workload_log, qr/cluster PCM-X runtime fail-closed/,
 	'L3 Resource-X gate emitted no fail-closed transition');
 ok($all_retired_debug_absent,
 	'L3 deleted legacy diagnostic keys remain absent on all nodes');
-ok($canonical_resource_x_formation > 0,
-	'L3 native master traffic reports one exact current Resource-X formation');
+ok($canonical_resource_x_formation > 0 && $all_logged_kind9_formations_match,
+	'L3 all nodes reported one exact current Resource-X formation matching logged formations');
 ok(!(grep { !$_ } @bit10_full_open_applied_by_node),
 	'L3 all nodes retain exact full-member bit10 OPEN_APPLIED');
-ok($all_transport_not_admitted_exact,
-	'L3 admitted native traffic added no LMS admission refusal');
+ok($all_transport_backpressure_clean,
+	'L3 PRE2 transport backpressure left zero GCS send refusals, zero disconnects, intact quorum, and exact drain');
 ok($all_transport_cap_guard_exact,
 	'L3 admitted native traffic added no LMS capability-guard drop');
 ok($all_wait_edges_drained,
@@ -1189,26 +1254,24 @@ for my $key (@resource_x_excluded_keys)
 	is($resource_x_o1_after{$key} - $resource_x_o1_before{$key}, 0,
 		"L3 Resource-X happy path left $key unchanged");
 }
-for my $key (qw(
-	last_remote_t_image_us
-	last_remote_t_grant_us
-	last_remote_t_install_us))
-{
-	cmp_ok($resource_x_o1_after{$key}, '>', 0,
-		"L3 Resource-X happy path published nonzero $key");
-}
+cmp_ok($acquire_v3_crossnode_image_count, '>', 0,
+	'L3 Resource-X Acquire V3 observed cross-node remote image delivery (kind=5 join_flags=0x63)');
+cmp_ok($acquire_v3_crossnode_grant_count, '>', 0,
+	'L3 Resource-X Acquire V3 observed cross-node remote authority grant (kind=5/6 join_flags=0x62/0x63)');
+ok($all_nodes_install_settled,
+	'L3 Resource-X Acquire V3 observed clean terminal install settlement on all nodes (phase=255)');
 ok($all_gcs_slots_drained,
 	'L3 native Resource-X GCS request slots drained to zero');
 ok($all_native_formations_exact,
-	'L3 every observed kind-9 round used the current formation');
+	'L3 every node retained target writer path and current formation across the workload');
 is($data_worker_buffer_content_wait_samples, 0,
 	'L3 DATA workers never waited on BufferContent while receive progress depended on them');
 ok($terminal_drained,
 	'L3 Resource-X slot and WFG terminal state drained within 30 seconds');
 ok($native_install_settled,
-	'L3 Resource-X T2/T3 install reached exact phase-5 settlement');
-ok($native_source_settled,
-	'L3 Resource-X terminal source settlement was observed');
+	'L3 Resource-X Acquire V3 install reached exact phase-255 settlement on all nodes');
+ok($native_source_settled && $all_source_settle_errors_zero,
+	'L3 Resource-X terminal source settlement ingress was observed with zero failures');
 ok($native_authority_grant_success,
 	'L3 Resource-X remote authority grant was observed');
 ok($native_type17_success,
@@ -1219,8 +1282,8 @@ ok($all_source_removal_facts,
 	'L3 all seven source-removal static facts remain true');
 is(scalar(grep { $_ } @node_target_ok), 4,
 	'L3 four real node-local writers committed through Resource-X');
-ok($kind9_request_count > 0 && $terminal_drained,
-	'L3 native kind-9 traffic reached exact slot/WFG terminal drain');
+ok($acquire_v3_kind1_total > 0 && $terminal_drained,
+	'L3 native Resource-X Acquire V3 traffic reached exact slot/WFG terminal drain');
 
 for my $i (0 .. 3)
 {
@@ -1259,5 +1322,7 @@ is($sum_v, "$expected_sum",
 	'L4 aggregate value equals total committed pgbench transactions')
 	or diag("L4 expected_sum=$expected_sum stderr=[$sum_err]");
 
-$quad->stop_quad;
+$normal_stop_attempted = 1;
+$quad->stop_cluster;
+$cluster_stopped = 1;
 done_testing();

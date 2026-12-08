@@ -1,23 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * cluster_space_identity_read_driver.c
- *	  Drive the space identity read from a separate backend.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/cluster_space_identity_read_driver.c
- *
- * NOTES
- *	  The native PCM fixture and the PI holder use independent process
- *	  globals.
- *
- *-------------------------------------------------------------------------
- */
+/* The native PCM fixture and the PI holder use independent process globals. */
 #include <unistd.h>
 #include "test_cluster_native_resident_lock_fixture.inc"
 #include "cluster/cluster_pcm_direct_init.h"

@@ -15,6 +15,15 @@ use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 my $script_dir = abs_path(dirname(__FILE__) . '/../../../cluster_tap/pre2');
 sub _now { return clock_gettime(CLOCK_MONOTONIC); }
 
+sub _positive_int_env
+{
+	my ($name, $default) = @_;
+	my $raw = $ENV{$name};
+	return $default if !defined($raw) || $raw eq '';
+	die "invalid $name: $raw" unless $raw =~ /^[1-9][0-9]*$/;
+	return $raw + 0;
+}
+
 sub _driver
 {
 	my ($self, $op, $args, $budget) = @_;
@@ -90,25 +99,27 @@ sub start_cluster
 	die 'fixture is already running' if $self->{running};
 	$self->{normal_stop_proven} = 0;
 	$self->{running} = 1; # A failed start still needs explicit cleanup.
-	$self->_driver('shared_start', {});
+	my $start_budget = _positive_int_env('PGRAC_PRE2_START_BUDGET', 120);
+	my $sql_timeout  = _positive_int_env('PGRAC_PRE2_SQL_TIMEOUT', 10);
+	$self->_driver('shared_start', {}, $start_budget);
 	my $sysid;
 	my $node_id = 0;
 	for my $node (@{$self->{nodes}})
 	{
 		$node->_update_pid(-1);
 		my $identity = $node->safe_psql('postgres',
-			q{SELECT system_identifier::text || '|' || catalog_version_no FROM pg_control_system()}, timeout => 10);
+			q{SELECT system_identifier::text || '|' || catalog_version_no FROM pg_control_system()}, timeout => $sql_timeout);
 		my ($current, $catalog) = split /\|/, $identity;
-		die 'PRE2 format is not activated' unless ($catalog // '') eq '202609290';
+		die 'PRE2 format is not activated' unless ($catalog // '') eq '202612060';
 		die 'invalid shared system identity' unless ($current // '') =~ /^[1-9][0-9]*$/;
 		$sysid //= $current;
 		die 'different system identifiers' unless $current eq $sysid;
 		my $mode = $node->safe_psql('postgres', q{SELECT current_setting('cluster.enabled') || '|' ||
 			current_setting('cluster.shared_catalog') || '|' || current_setting('cluster.shared_config') || '|' ||
 			current_setting('cluster.controlfile_shared_authority') || '|' ||
-			current_setting('cluster.merged_recovery')}, timeout => 10);
+			current_setting('cluster.merged_recovery')}, timeout => $sql_timeout);
 		die 'fixture is not configuration C' unless $mode eq 'on|on|on|on|on';
-		my $id = $node->safe_psql('postgres', q{SHOW cluster.node_id}, timeout => 10);
+		my $id = $node->safe_psql('postgres', q{SHOW cluster.node_id}, timeout => $sql_timeout);
 		die 'configured member identity differs' unless $id eq "$node_id";
 		$node_id++;
 	}
@@ -136,7 +147,8 @@ sub _data_identity
 sub wait_open
 {
 	my ($self) = @_;
-	my $deadline = _now() + 60;
+	my $open_budget = _positive_int_env('PGRAC_PRE2_OPEN_BUDGET', 60);
+	my $deadline = _now() + $open_budget;
 	my @writers;
 	while (1)
 	{
@@ -230,7 +242,8 @@ sub stop_cluster
 	my ($self, %opts) = @_;
 	die 'fixture is not running' unless $self->{running};
 	my $nodes = $opts{nodes} // [0 .. $#{$self->{nodes}}];
-	my $exit = $self->_driver('shared_stop', {nodes => $nodes});
+	my $stop_budget = _positive_int_env('PGRAC_PRE2_STOP_BUDGET', 120);
+	my $exit = $self->_driver('shared_stop', {nodes => $nodes}, $stop_budget);
 	$self->{running} = 0;
 	$self->{nodes}[$_]->_update_pid(-1) for @$nodes;
 	my %wanted = map { $_ => 1 } @$nodes;

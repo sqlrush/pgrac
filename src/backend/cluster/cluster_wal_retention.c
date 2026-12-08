@@ -1306,12 +1306,18 @@ cluster_wal_retention_root_publish_begin_exact(const ClusterControlRootReadToken
 		}
 		if (!walr_share_request_init(thread_id, &guard->walr.request)) {
 			pfree(guard);
-			return CLUSTER_WAL_PIN_UNAVAILABLE;
+			return CLUSTER_WAL_PIN_INVALID;
 		}
 		result = walr_request_acquire_actual(&guard->walr.request);
 		if (result != CLUSTER_LOCK_ACQUIRE_OK_GRANTED) {
 			pfree(guard);
-			return CLUSTER_WAL_PIN_UNAVAILABLE;
+			if (result == CLUSTER_LOCK_ACQUIRE_NOT_AVAIL
+				|| result == CLUSTER_LOCK_ACQUIRE_FAIL_TIMEOUT
+				|| result == CLUSTER_LOCK_ACQUIRE_FAIL_SHARD_REMASTERING
+				|| result == CLUSTER_LOCK_ACQUIRE_FAIL_STALE_GENERATION
+				|| result == CLUSTER_LOCK_ACQUIRE_FAIL_RESERVATION_FULL)
+				return CLUSTER_WAL_PIN_UNAVAILABLE;
+			return CLUSTER_WAL_PIN_INVALID;
 		}
 		guard->walr.held = true;
 	}

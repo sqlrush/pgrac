@@ -106,6 +106,26 @@ cluster_ic_local_capability_word(void)
 ResourceOwner CurrentResourceOwner = (void *)1;
 BackendType MyBackendType = B_BG_WRITER;
 MemoryContext TopMemoryContext = (void *)1;
+MemoryContext CurrentMemoryContext = (void *)1;
+static int fixture_errcode;
+static unsigned error_state_flushes;
+static bool cluster_bufmgr_aux_remote_s_victim_exhausted;
+static int managed_identity_throw_errcode;
+static bool managed_identity_throw_aux_exhausted;
+
+int
+geterrcode(void)
+{
+	return fixture_errcode;
+}
+
+void
+FlushErrorState(void)
+{
+	if (error_state_flushes < UINT_MAX)
+		error_state_flushes++;
+	fixture_errcode = 0;
+}
 BufferUsage pgBufferUsage;
 static BufferDescPadded descriptors[2];
 BufferDescPadded *BufferDescriptors = descriptors;
@@ -229,6 +249,13 @@ cluster_space_relation_read_identity(RelFileLocator locator, ClusterSpaceIdentit
 	managed_identity_reads++;
 	if (directory_io_entered)
 		managed_identity_reads_in_directory_io++;
+	if (managed_identity_throw_errcode != 0) {
+		fixture_errcode = managed_identity_throw_errcode;
+		if (managed_identity_throw_aux_exhausted)
+			cluster_bufmgr_aux_remote_s_victim_exhausted = true;
+		CurrentMemoryContext = (MemoryContext)2;
+		pg_re_throw();
+	}
 	return managed_identity_read(locator, out);
 }
 static bool require_data_io_scope;
@@ -1407,6 +1434,12 @@ reset_for_fork_internal(ForkNumber data_fork, bool seed_data_record)
 	concurrent_sync = 0;
 	writes = syncs = reads = wal_flushes = aborts = 0;
 	cluster_smart_fusion = cluster_past_image = false;
+	CurrentMemoryContext = TopMemoryContext;
+	fixture_errcode = 0;
+	error_state_flushes = 0;
+	cluster_bufmgr_aux_remote_s_victim_exhausted = false;
+	managed_identity_throw_errcode = 0;
+	managed_identity_throw_aux_exhausted = false;
 	error_context_stack = NULL;
 	cluster_page_wal_shmem_init();
 	if (seed_data_record)
@@ -1434,6 +1467,7 @@ clean(void)
 	}
 	UT_ASSERT(error_context_stack == NULL);
 	UT_ASSERT_EQ(InterruptHoldoffCount, 0);
+	UT_ASSERT(!cluster_bufmgr_aux_remote_s_victim_exhausted);
 }
 static void
 success_and_old_completion(void)
@@ -7526,13 +7560,98 @@ new_boot_answers_only_for_its_own_empty_pi(void)
 	clean();
 }
 
+static void
+check_deferred_identity_warmup_abandon_for_aux(BackendType aux_type)
+{
+	volatile bool caught = false;
+	volatile bool loaded = true;
+	MemoryContext caller_context = (MemoryContext)1;
+
+	reset();
+	MyBackendType = aux_type;
+	CurrentMemoryContext = caller_context;
+	managed_identity_reads = 0;
+	managed_identity_throw_errcode = ERRCODE_INSUFFICIENT_RESOURCES;
+	managed_identity_throw_aux_exhausted = true;
+	cluster_pi_defer_identity_read(identity.key.locator);
+	UT_ASSERT(cluster_bufmgr_pi_identity_read_pending_v1());
+	PG_TRY();
+	{
+		loaded = cluster_bufmgr_pi_load_deferred_identity_v1();
+	}
+	PG_CATCH();
+	{
+		caught = true;
+	}
+	PG_END_TRY();
+	UT_ASSERT(!caught);
+	UT_ASSERT(!loaded);
+	UT_ASSERT_EQ(managed_identity_reads, 1);
+	UT_ASSERT_EQ(error_state_flushes, 1);
+	UT_ASSERT(CurrentMemoryContext == caller_context);
+	UT_ASSERT(!cluster_bufmgr_pi_identity_read_pending_v1());
+	UT_ASSERT(!cluster_bufmgr_pi_reading_identity_v1(&descriptors[0].bufferdesc.tag));
+	UT_ASSERT(!cluster_bufmgr_aux_remote_s_victim_exhausted);
+	CurrentMemoryContext = caller_context;
+	cluster_bufmgr_aux_remote_s_victim_exhausted = false;
+	clean();
+}
+
+static void
+check_deferred_identity_warmup_rethrow(int expected_code, bool stale_flag)
+{
+	volatile bool caught = false;
+	volatile bool loaded = true;
+
+	reset();
+	MyBackendType = B_CHECKPOINTER;
+	managed_identity_reads = 0;
+	managed_identity_throw_errcode = expected_code;
+	managed_identity_throw_aux_exhausted = false;
+	if (stale_flag)
+		cluster_bufmgr_aux_remote_s_victim_exhausted = true;
+	cluster_pi_defer_identity_read(identity.key.locator);
+	UT_ASSERT(cluster_bufmgr_pi_identity_read_pending_v1());
+	PG_TRY();
+	{
+		loaded = cluster_bufmgr_pi_load_deferred_identity_v1();
+	}
+	PG_CATCH();
+	{
+		caught = true;
+	}
+	PG_END_TRY();
+	UT_ASSERT(caught);
+	UT_ASSERT_EQ(managed_identity_reads, 1);
+	UT_ASSERT_EQ(error_state_flushes, 0);
+	UT_ASSERT_EQ(geterrcode(), expected_code);
+	UT_ASSERT(!cluster_bufmgr_pi_identity_read_pending_v1());
+	UT_ASSERT(!cluster_bufmgr_pi_reading_identity_v1(&descriptors[0].bufferdesc.tag));
+	UT_ASSERT(!cluster_bufmgr_aux_remote_s_victim_exhausted);
+	(void)loaded;
+	CurrentMemoryContext = TopMemoryContext;
+	cluster_bufmgr_aux_remote_s_victim_exhausted = false;
+	clean();
+}
+
+static void
+deferred_identity_warmup_abandons_aux_remote_s_exhaustion_only(void)
+{
+	check_deferred_identity_warmup_abandon_for_aux(B_CHECKPOINTER);
+	check_deferred_identity_warmup_abandon_for_aux(B_BG_WRITER);
+	check_deferred_identity_warmup_rethrow(ERRCODE_IO_ERROR, false);
+	check_deferred_identity_warmup_rethrow(ERRCODE_INSUFFICIENT_RESOURCES, false);
+	check_deferred_identity_warmup_rethrow(ERRCODE_INSUFFICIENT_RESOURCES, true);
+}
+
 #endif
 
 int
 main(void)
 {
 #ifndef PGRAC_TEST_REAL_PI_WRITEBACK
-	UT_PLAN(113);
+	UT_PLAN(114);
+	UT_RUN(deferred_identity_warmup_abandons_aux_remote_s_exhaustion_only);
 	UT_RUN(space_revoked_identity_and_cold_writer_need_a_later_managed_read);
 	UT_RUN(space_identity_managed_read_acquires_cold_and_revoked_pages);
 	UT_RUN(space_holder_loads_missing_identity_before_retrying_retirement);

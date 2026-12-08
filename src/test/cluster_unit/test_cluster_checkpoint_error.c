@@ -73,14 +73,26 @@ enum ErrorCleanupAction {
 	ERROR_ACTION_COUNT
 };
 static unsigned error_calls[ERROR_ACTION_COUNT], next_action;
+static bool yield_order_mode;
+static bool request_uses_yield_cleanup;
 static uint64 sleep_us;
 static MemoryContext error_context;
 
 static void
 error_cleanup(enum ErrorCleanupAction action)
 {
-	UT_ASSERT_EQ(action, next_action++);
-	UT_ASSERT_EQ(InterruptHoldoffCount, action < ERROR_SLEEP ? 1 : 0);
+	if (yield_order_mode) {
+		static const enum ErrorCleanupAction yield_seq[]
+			= { ERROR_LWLOCKS,	 ERROR_CV,		ERROR_WAIT,	 ERROR_UNLOCK_BUFFERS,
+				ERROR_RESOURCES, ERROR_BUFFERS, ERROR_SMGR,	 ERROR_FILES,
+				ERROR_HASH,		 ERROR_CONTEXT, ERROR_RESET, ERROR_CLOSE };
+		UT_ASSERT(next_action < lengthof(yield_seq));
+		UT_ASSERT_EQ(action, yield_seq[next_action++]);
+		UT_ASSERT_EQ(InterruptHoldoffCount, action != ERROR_CLOSE ? 1 : 0);
+	} else {
+		UT_ASSERT_EQ(action, next_action++);
+		UT_ASSERT_EQ(InterruptHoldoffCount, action < ERROR_SLEEP ? 1 : 0);
+	}
 	++error_calls[action];
 }
 static void
@@ -123,6 +135,7 @@ error_sleep(long delay)
 #define pg_usleep(delay) error_sleep(delay)
 #define smgrcloseall() error_cleanup(ERROR_CLOSE)
 #include "test_cluster_checkpoint_error.inc"
+#include "test_cluster_checkpoint_yield.inc"
 
 /* The foreground requester executes its original counter protocol while the
  * checkpointer error block runs at the first wait boundary. */
@@ -146,13 +159,17 @@ ConditionVariableSleep(ConditionVariable *cv, uint32 wait_event)
 	UT_ASSERT_EQ(wait_event, WAIT_EVENT_CHECKPOINT_START);
 	UT_ASSERT_EQ(++request_waits, 1);
 	++CheckpointerShmem->ckpt_started;
-	CheckpointerErrorFixture(error_context);
+	if (request_uses_yield_cleanup)
+		CheckpointerYieldCleanup(error_context);
+	else
+		CheckpointerErrorFixture(error_context);
 }
-void
+bool
 CreateCheckPoint(int flags)
 {
 	(void)flags;
 	UT_ASSERT(false); /* The requester is a backend, not standalone. */
+	return false;
 }
 static int
 request_signal(pid_t pid, int sig)
@@ -188,6 +205,8 @@ reset_error_fixture(void)
 	cf_owner_eor_authority = false;
 	ckpt_active = true;
 	broadcasts = spin_depth = next_action = 0;
+	yield_order_mode = false;
+	request_uses_yield_cleanup = false;
 	sleep_us = 0;
 	request_waits = 0;
 	memset(error_calls, 0, sizeof(error_calls));
@@ -289,15 +308,94 @@ UT_TEST(waiting_checkpoint_requester_receives_the_original_failure)
 	UT_ASSERT_EQ(prepare_calls, 0);
 }
 
+UT_TEST(online_yield_cleanup_releases_resources_without_error_or_sleep)
+{
+	reset_error_fixture();
+	yield_order_mode = true;
+	retiring_mode = ShareLock;
+	retire_remaining = 3;
+	cf_attempt.control_owner_id = 201;
+	CheckpointerYieldCleanup(error_context);
+	UT_ASSERT_EQ(error_calls[ERROR_REPORT], 0);
+	UT_ASSERT_EQ(error_calls[ERROR_FLUSH], 0);
+	UT_ASSERT_EQ(error_calls[ERROR_SLEEP], 0);
+	UT_ASSERT_EQ(error_calls[ERROR_LWLOCKS], 1);
+	UT_ASSERT_EQ(error_calls[ERROR_CV], 1);
+	UT_ASSERT_EQ(error_calls[ERROR_WAIT], 1);
+	UT_ASSERT_EQ(error_calls[ERROR_UNLOCK_BUFFERS], 1);
+	UT_ASSERT_EQ(error_calls[ERROR_RESOURCES], 1);
+	UT_ASSERT_EQ(error_calls[ERROR_BUFFERS], 1);
+	UT_ASSERT_EQ(error_calls[ERROR_SMGR], 1);
+	UT_ASSERT_EQ(error_calls[ERROR_FILES], 1);
+	UT_ASSERT_EQ(error_calls[ERROR_HASH], 1);
+	UT_ASSERT_EQ(error_calls[ERROR_CONTEXT], 1);
+	UT_ASSERT_EQ(error_calls[ERROR_RESET], 1);
+	UT_ASSERT_EQ(error_calls[ERROR_CLOSE], 1);
+	UT_ASSERT_EQ(next_action, 12);
+	UT_ASSERT_EQ(InterruptHoldoffCount, 0);
+	UT_ASSERT(ShutdownRequestPending && requested);
+	UT_ASSERT_EQ(failure, CLUSTER_NORMAL_STOP_FAILURE_NONE);
+	UT_ASSERT_EQ(retiring_mode, ShareLock);
+	UT_ASSERT_EQ(cf_attempt.control_owner_id, 201);
+	UT_ASSERT_EQ(CheckpointerShmem->startup_sync_state, STARTUP_SYNC_DONE);
+	UT_ASSERT_EQ(CheckpointerShmem->ckpt_failed, 8);
+	UT_ASSERT_EQ(CheckpointerShmem->ckpt_done, 44);
+	UT_ASSERT(!ckpt_active);
+	UT_ASSERT_EQ(broadcasts, 1);
+	UT_ASSERT_EQ(sleep_us, UINT64_C(0));
+}
+
+UT_TEST(online_yield_cleanup_immediately_enters_normal_stop_handler)
+{
+	reset_error_fixture();
+	yield_order_mode = true;
+	CheckpointerYieldCleanup(error_context);
+	UT_ASSERT_EQ(fixture_now, UINT64_C(1000000));
+	UT_ASSERT_EQ(sleep_us, UINT64_C(0));
+	UT_ASSERT(!ExitOnAnyError);
+	run_handler();
+	UT_ASSERT_EQ(exit_code, 0);
+	UT_ASSERT(ExitOnAnyError);
+	UT_ASSERT_EQ(prepare_calls, 1);
+	UT_ASSERT_EQ(checkpoint_calls, 1);
+	UT_ASSERT_EQ(budget_begins, 1);
+	UT_ASSERT_EQ(tail_begins, 1);
+	UT_ASSERT_EQ(complete_calls, 1);
+	UT_ASSERT_EQ(failure, CLUSTER_NORMAL_STOP_FAILURE_NONE);
+	assert_no_fallback();
+}
+
+UT_TEST(waiting_checkpoint_requester_sees_yield_as_not_completed)
+{
+	reset_error_fixture();
+	yield_order_mode = true;
+	request_uses_yield_cleanup = true;
+	if (setjmp(exit_boundary) == 0)
+		RequestCheckpoint(CHECKPOINT_WAIT);
+	UT_ASSERT_EQ(exit_code, 1);
+	UT_ASSERT_EQ(request_waits, 1);
+	UT_ASSERT(strcmp(last_message, "checkpoint request failed") == 0);
+	UT_ASSERT_EQ(CheckpointerShmem->ckpt_failed, 8);
+	UT_ASSERT_EQ(CheckpointerShmem->ckpt_done, 45);
+	UT_ASSERT_EQ(error_calls[ERROR_REPORT], 0);
+	UT_ASSERT_EQ(sleep_us, UINT64_C(0));
+	UT_ASSERT(ShutdownRequestPending && requested);
+	UT_ASSERT_EQ(failure, CLUSTER_NORMAL_STOP_FAILURE_NONE);
+	UT_ASSERT_EQ(prepare_calls, 0);
+}
+
 int
 main(void)
 {
-	UT_PLAN(5);
+	UT_PLAN(8);
 	UT_RUN(online_error_cleans_once_and_preserves_shutdown_intent);
 	UT_RUN(online_error_does_not_abort_a_completed_startup_sync);
 	UT_RUN(online_error_reports_failure_instead_of_checkpoint_success);
 	UT_RUN(online_error_returns_to_the_original_normal_stop_handler);
 	UT_RUN(waiting_checkpoint_requester_receives_the_original_failure);
+	UT_RUN(online_yield_cleanup_releases_resources_without_error_or_sleep);
+	UT_RUN(online_yield_cleanup_immediately_enters_normal_stop_handler);
+	UT_RUN(waiting_checkpoint_requester_sees_yield_as_not_completed);
 	UT_DONE();
 	return ut_failed_count != 0;
 }

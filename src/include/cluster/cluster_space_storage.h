@@ -245,4 +245,21 @@ extern void cluster_space_drop_finish(ClusterSpaceDropState *state);
  * No previous record or process-local intent is required at a checkpoint cut. */
 extern bool cluster_space_drop_replay_commit(XLogReaderState *record, TransactionId xid);
 
+/* Read-only disk state of a KO-retired relation probed outside shared_buffers
+ * and PCM/GCS. LIVE with a different incarnation and missing/non-empty MAIN
+ * are both classified as INVALID (fail-closed retain). */
+typedef enum ClusterSpaceDropDiskState {
+	CLUSTER_SPACE_DROP_DISK_INVALID = 0,
+	CLUSTER_SPACE_DROP_DISK_LIVE_SAME,
+	CLUSTER_SPACE_DROP_DISK_TOMBSTONED_SAME,
+	CLUSTER_SPACE_DROP_DISK_UNLINKED_EMPTY
+} ClusterSpaceDropDiskState;
+
+/* Raw read-only probe of shared storage for a KO-retired (locator, incarnation).
+ * Never installs shared buffers, acquires PCM/GCS locks, creates files, or
+ * writes bytes. Caller must hold no CTRC, KO, or buffer locks. */
+extern ClusterSpaceDropDiskState
+cluster_space_drop_probe_disk_state_v4(RelFileLocator locator,
+									   const uint8 expected_incarnation[16]);
+
 #endif /* CLUSTER_SPACE_STORAGE_H */

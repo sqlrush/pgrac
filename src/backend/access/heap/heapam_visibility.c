@@ -101,6 +101,9 @@
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "storage/bufmgr.h"
+#ifdef USE_PGRAC_CLUSTER
+#include "storage/buf_internals.h"
+#endif
 #include "storage/procarray.h"
 #include "utils/builtins.h"
 #include "utils/combocid.h"
@@ -158,6 +161,104 @@ cluster_plain_xmax_provably_foreign(HeapTupleHeader tuple)
 	if ((tuple->t_infomask & HEAP_XMAX_IS_MULTI) || HEAP_XMAX_IS_LOCKED_ONLY(tuple->t_infomask))
 		return false;
 	return cluster_xid_provably_foreign(HeapTupleHeaderGetRawXmax(tuple));
+}
+
+/*
+ * Fast-path eligibility guard for page-level cleanout upper-bound SCN.
+ * Disabled on CR buffers (defense-in-depth), during recovery, and when the
+ * visibility-injection test hook forces the cluster overlay path.
+ *
+ * Spec: spec-3.4c-delayed-cleanout-d5b-commit-scn-yellow-perf-hardening.md
+ */
+static inline bool
+cluster_buffer_cleanout_fastpath_allowed_base(Buffer buffer)
+{
+	if (!BufferIsValid(buffer) || RecoveryInProgress())
+		return false;
+	if (!BufferIsLocal(buffer) && BufferDescriptors != NULL
+		&& GetBufferDescriptor(buffer - 1)->buffer_type == BUF_TYPE_CR)
+		return false;
+	return true;
+}
+
+static inline bool
+cluster_buffer_cleanout_fastpath_allowed(Buffer buffer)
+{
+	if (!cluster_buffer_cleanout_fastpath_allowed_base(buffer))
+		return false;
+#ifdef ENABLE_INJECTION
+	if (cluster_test_force_visibility_cluster_path)
+		return false;
+#endif
+	return true;
+}
+
+/*
+ * Compare page cleanout upper-bound SCN against snapshot read_scn using the
+ * exact same comparator and non-strict boundary as single-transaction commit
+ * SCN visibility (cluster_visibility_decide_by_scn).
+ */
+static inline bool
+cluster_page_cleanout_covers(Page page, SCN read_scn)
+{
+	if (!PageHasItlCleanoutHeader(page) || !SCN_VALID(read_scn))
+		return false;
+	return cluster_visibility_decide_by_scn(ClusterPageGetItlCleanoutUpperScn(page), read_scn)
+		   == CLUSTER_VISIBILITY_VISIBLE;
+}
+
+static inline bool
+cluster_tuple_xmax_cleaned_applicable(HeapTupleHeader tuple)
+{
+	return (tuple->t_infomask2 & HEAP_CLUSTER_XMAX_CLEANED) != 0
+		   && (tuple->t_infomask & (HEAP_XMAX_INVALID | HEAP_XMAX_IS_MULTI)) == 0
+		   && !HEAP_XMAX_IS_LOCKED_ONLY(tuple->t_infomask);
+}
+
+static inline void
+cluster_vis_note_cleanout_candidate(Buffer buffer, HeapTupleHeader tuple, TransactionId xid,
+									SCN proof_scn, bool is_bound, int proven_origin,
+									Snapshot snapshot)
+{
+	Page page;
+	uint8 slot_idx = CLUSTER_ITL_SLOT_UNALLOCATED;
+	bool stamp_slot = false;
+	bool cross_slot_ok = false;
+
+	if (!BufferIsValid(buffer) || snapshot == NULL || !SCN_VALID(snapshot->read_scn)
+		|| !TransactionIdIsNormal(xid) || !SCN_VALID(proof_scn)
+		|| !cluster_buffer_cleanout_fastpath_allowed(buffer))
+		return;
+
+	page = BufferGetPage(buffer);
+	if (!PageHasItlCleanoutHeader(page))
+		return;
+
+	if (proven_origin >= 0)
+		cross_slot_ok = (cluster_xid_origin_slot(xid) == proven_origin);
+	else
+		cross_slot_ok = (cluster_xid_origin_slot(xid) >= 0);
+
+	if (!is_bound && tuple->t_itl_slot_idx < CLUSTER_ITL_INITRANS_DEFAULT) {
+		const ClusterItlSlotData *slot = &ClusterPageGetItlSlots(page)[tuple->t_itl_slot_idx];
+
+		if (TransactionIdEquals(slot->xid, xid)
+			&& (slot->flags == ITL_FLAG_ACTIVE || slot->flags == ITL_FLAG_NEEDS_CLEANOUT
+				|| slot->flags == ITL_FLAG_COMMITTED)) {
+			slot_idx = tuple->t_itl_slot_idx;
+			stamp_slot = (slot->flags == ITL_FLAG_ACTIVE || slot->flags == ITL_FLAG_NEEDS_CLEANOUT);
+		}
+	}
+
+	if (cluster_itl_cleanout_batch_active_for(buffer, snapshot->read_scn)) {
+		cluster_itl_cleanout_batch_note(buffer, xid, proof_scn, slot_idx, cross_slot_ok,
+										stamp_slot);
+	} else if (stamp_slot && slot_idx < CLUSTER_ITL_INITRANS_DEFAULT) {
+		const ClusterItlSlotData *slot = &ClusterPageGetItlSlots(page)[slot_idx];
+
+		if (slot->flags == ITL_FLAG_ACTIVE)
+			(void)cluster_itl_cleanout_lazy(buffer, slot_idx, xid, proof_scn);
+	}
 }
 
 /*
@@ -891,6 +992,8 @@ cluster_satisfies_update_fork(HeapTuple htup, CommandId curcid, Buffer buffer, T
 	TransactionId raw_xmax;
 	ClusterVisResolve r;
 	bool xmin_remote_visible = false;
+	bool xmin_local_cleaned = false;
+	bool page_cleanout_valid;
 	bool lock_only;
 	bool is_delete;
 	ClusterVisXidKind kind;
@@ -899,6 +1002,10 @@ cluster_satisfies_update_fork(HeapTuple htup, CommandId curcid, Buffer buffer, T
 		return false;
 	if (!PageHasItl(BufferGetPage(buffer)))
 		return false;
+
+	page_cleanout_valid = cluster_buffer_cleanout_fastpath_allowed_base(buffer)
+						  && PageHasItlCleanoutHeader(BufferGetPage(buffer))
+						  && SCN_VALID(ClusterPageGetItlCleanoutUpperScn(BufferGetPage(buffer)));
 
 	/* ---- xmin ----
 	 *
@@ -911,7 +1018,29 @@ cluster_satisfies_update_fork(HeapTuple htup, CommandId curcid, Buffer buffer, T
 	 * stronger: it proves xmin committed even after that historical ITL slot is
 	 * recycled, so only the exact FROZEN bit pair skips xmin resolution.
 	 */
-	if (cluster_vis_xmin_needs_resolution(tuple->t_infomask)) {
+	if (page_cleanout_valid && (tuple->t_infomask2 & HEAP_CLUSTER_XMIN_CLEANED) != 0) {
+		int xmin_origin = cluster_xid_origin_slot(raw_xmin);
+
+		if (xmin_origin == cluster_node_id)
+			xmin_local_cleaned = true;
+		else if (xmin_origin >= 0)
+			xmin_remote_visible = true;
+		else {
+			ClusterUndoTTSlotRef xmin_ref;
+
+			if (tuple->t_itl_slot_idx < CLUSTER_ITL_INITRANS_DEFAULT
+				&& cluster_itl_get_tt_ref(BufferGetPage(buffer), tuple->t_itl_slot_idx, &xmin_ref)
+				&& xmin_ref.tt_slot_id != 0 && TransactionIdEquals(xmin_ref.local_xid, raw_xmin)) {
+				if (xmin_ref.origin_node_id == (uint16)cluster_node_id)
+					xmin_local_cleaned = true;
+				else
+					xmin_remote_visible = true;
+			} else if (!cluster_peer_mode_enabled())
+				xmin_local_cleaned = true;
+			else
+				xmin_remote_visible = true;
+		}
+	} else if (cluster_vis_xmin_needs_resolution(tuple->t_infomask)) {
 		cluster_visibility_resolve_tuple(buffer, tuple, raw_xmin, CLUSTER_VIS_XMIN, &r);
 		switch (
 			cluster_vis_evidence_route(r.evidence, TransactionIdIsCurrentTransactionId(raw_xmin))) {
@@ -964,8 +1093,13 @@ cluster_satisfies_update_fork(HeapTuple htup, CommandId curcid, Buffer buffer, T
 		/* PGRAC: spec-6.15 D7 — a provably-foreign INVALID hint may be a
 		 * poison stamp from the native no-authority era; never trust it:
 		 * fall through to the xmax resolve below. */
-		if (!cluster_plain_xmax_provably_foreign(tuple))
+		if (!cluster_plain_xmax_provably_foreign(tuple)) {
+			if (xmin_local_cleaned) {
+				*res = TM_Ok;
+				return true;
+			}
 			return false; /* local xmin: PG-native */
+		}
 	}
 
 	raw_xmax = HeapTupleHeaderGetRawXmax(tuple);
@@ -1007,6 +1141,13 @@ cluster_satisfies_update_fork(HeapTuple htup, CommandId curcid, Buffer buffer, T
 	is_delete = !lock_only && !HeapTupleHeaderIndicatesMovedPartitions(tuple)
 				&& ItemPointerEquals(&htup->t_self, &tuple->t_ctid);
 	kind = lock_only ? CLUSTER_VIS_XMAX_LOCK_ONLY : CLUSTER_VIS_XMAX_UPDATE;
+
+	if (page_cleanout_valid && !lock_only
+		&& (tuple->t_infomask2 & HEAP_CLUSTER_XMAX_CLEANED) != 0) {
+		cluster_vis_bump_xmax_resolved_count();
+		*res = is_delete ? TM_Deleted : TM_Updated;
+		return true;
+	}
 
 	/* Only consumers with the exact unlocked writer bridge may defer this
 	 * proof. TM_BeingModified is dispatch, not an IN_PROGRESS verdict. In
@@ -1880,6 +2021,11 @@ cluster_remote_live_xmax_keeps_visible(Buffer buffer, HeapTupleHeader tuple, Sna
 		return 1;
 	if (HEAP_XMAX_IS_LOCKED_ONLY(tuple->t_infomask))
 		return 1; /* a lock-only xmax never deletes the row */
+	if ((tuple->t_infomask & HEAP_XMAX_IS_MULTI) == 0
+		&& cluster_buffer_cleanout_fastpath_allowed(buffer)
+		&& cluster_tuple_xmax_cleaned_applicable(tuple)
+		&& cluster_page_cleanout_covers(BufferGetPage(buffer), snapshot->read_scn))
+		return 0; /* committed delete/update <= page cleanout upper SCN <= read_scn */
 	if (tuple->t_infomask & HEAP_XMAX_IS_MULTI) {
 		/*
 		 * PGRAC multi-xmax alias floor + spec-7.1 D3-a positive
@@ -1963,8 +2109,21 @@ cluster_remote_live_xmax_keeps_visible(Buffer buffer, HeapTupleHeader tuple, Sna
 
 	switch (cluster_vis_evidence_route(xr.evidence, TransactionIdIsCurrentTransactionId(xmax))) {
 	case CLUSTER_VIS_ROUTE_REMOTE_VERDICT:
-		if (xr.status == CLUSTER_TT_STATUS_COMMITTED || xr.status == CLUSTER_TT_STATUS_CLEANED_OUT)
+		if (xr.status == CLUSTER_TT_STATUS_COMMITTED
+			|| xr.status == CLUSTER_TT_STATUS_CLEANED_OUT) {
 			scn_decision = cluster_visibility_decide_by_scn(xr.commit_scn, snapshot->read_scn);
+			if ((tuple->t_infomask & HEAP_XMAX_IS_MULTI) == 0 && SCN_VALID(xr.commit_scn)
+				&& (!xr.commit_scn_is_bound || scn_decision == CLUSTER_VISIBILITY_VISIBLE)
+				&& cluster_itl_cleanout_batch_active_for(buffer, snapshot->read_scn)) {
+				int x_origin
+					= (xr.ref.tt_slot_id != 0 && TransactionIdEquals(xr.ref.local_xid, xmax))
+						  ? (int)xr.ref.origin_node_id
+						  : -1;
+
+				cluster_vis_note_cleanout_candidate(buffer, tuple, xmax, xr.commit_scn,
+													xr.commit_scn_is_bound, x_origin, snapshot);
+			}
+		}
 
 		switch (cluster_vis_cr_xmax_verdict(xr.status, scn_decision)) {
 		case CVV_VISIBLE:
@@ -2530,6 +2689,9 @@ HeapTupleSatisfiesMVCCInternal(HeapTuple htup, Snapshot snapshot, Buffer buffer)
 		TransactionId raw_xmin = HeapTupleHeaderGetRawXmin(tuple);
 		ClusterUndoTTSlotRef ref = { 0 };
 		bool ref_filled = false;
+		bool cleanout_covers
+			= cluster_buffer_cleanout_fastpath_allowed(buffer)
+			  && cluster_page_cleanout_covers(BufferGetPage(buffer), snapshot->read_scn);
 
 		/* Both tuple sides are already proved. A recycled DATA slot can be
 		 * newer than this snapshot without changing this frozen, undeleted
@@ -2538,6 +2700,13 @@ HeapTupleSatisfiesMVCCInternal(HeapTuple htup, Snapshot snapshot, Buffer buffer)
 		 * the original CR gate. */
 		if (SCN_VALID(snapshot->read_scn) && HeapTupleHeaderXminFrozen(tuple)
 			&& (tuple->t_infomask & HEAP_XMAX_INVALID) != 0)
+			goto cluster_mvcc_epoch_and_tuple_visibility;
+
+		if (cleanout_covers
+			&& (cluster_tuple_xmax_cleaned_applicable(tuple)
+				|| ((tuple->t_infomask2 & HEAP_CLUSTER_XMIN_CLEANED) != 0
+					&& (tuple->t_infomask & HEAP_XMAX_INVALID) != 0
+					&& !cluster_plain_xmax_provably_foreign(tuple))))
 			goto cluster_mvcc_epoch_and_tuple_visibility;
 
 		/*
@@ -2627,12 +2796,16 @@ HeapTupleSatisfiesMVCCInternal(HeapTuple htup, Snapshot snapshot, Buffer buffer)
 							   "PGRAC_NODE=%d PGRAC_ATTEMPT=0 ",
 							   cluster_node_id)));
 
-		/* VACUUM's exact FROZEN pair and PG's permanent bootstrap creator
-		 * already prove xmin committed. Neither needs a still-bound DATA slot.
-		 * The xmax half remains mandatory: creation proves nothing about a
-		 * later foreign deleter. */
+		/* Committed delete/update <= page cleanout upper SCN <= read_scn. */
+		if (cleanout_covers && cluster_tuple_xmax_cleaned_applicable(tuple))
+			CLUSTER_CATALOG_TRACE_RETURN(false);
+
+		/* VACUUM's exact FROZEN pair, PG's permanent bootstrap creator, and
+		 * page-cleanout-covered xmin already prove xmin committed before
+		 * read_scn.  The xmax half remains mandatory. */
 		if (!cluster_vis_xmin_needs_resolution(tuple->t_infomask)
-			|| TransactionIdEquals(raw_xmin, BootstrapTransactionId)) {
+			|| TransactionIdEquals(raw_xmin, BootstrapTransactionId)
+			|| (cleanout_covers && (tuple->t_infomask2 & HEAP_CLUSTER_XMIN_CLEANED) != 0)) {
 			switch (cluster_remote_live_xmax_keeps_visible(buffer, tuple, snapshot)) {
 			case 1:
 				CLUSTER_CATALOG_TRACE_RETURN(true);
@@ -2708,30 +2881,41 @@ HeapTupleSatisfiesMVCCInternal(HeapTuple htup, Snapshot snapshot, Buffer buffer)
 					decision = cluster_visibility_decide_by_scn(res.commit_scn, snapshot->read_scn);
 					switch (decision) {
 					case CLUSTER_VISIBILITY_VISIBLE: {
-						/*
-						 * spec-3.4c D4 + F1: opportunistic lazy cleanout
-						 * (hint-style, no WAL; L177 no-wait).  Stamp the page
-						 * slot commit_scn when the overlay says COMMITTED but
-						 * the on-page slot is still ACTIVE.
-						 */
-						Page page = BufferGetPage(buffer);
+						int xmin_origin = (res.ref.tt_slot_id != 0
+										   && TransactionIdEquals(res.ref.local_xid, raw_xmin))
+											  ? (int)res.ref.origin_node_id
+											  : -1;
 
-						/* PGRAC: spec-6.12i CP5 — a horizon-BOUND scn (below-
-						 * horizon verdict) must never be stamped as an exact
-						 * commit_scn: a later reader with a smaller read_scn
-						 * would decide committed-after off the stamp ->
-						 * false-invisible (Rule 8.A).  Bound resolves skip
-						 * the cleanout; the verdict itself already decided
-						 * this read. */
-						if (!res.commit_scn_is_bound && PageHasItl(page)
-							&& tuple->t_itl_slot_idx != CLUSTER_ITL_SLOT_UNALLOCATED
-							&& tuple->t_itl_slot_idx < CLUSTER_ITL_INITRANS_DEFAULT) {
-							ClusterItlSlotData *slot
-								= &ClusterPageGetItlSlots(page)[tuple->t_itl_slot_idx];
+						if (cluster_itl_cleanout_batch_active_for(buffer, snapshot->read_scn)) {
+							cluster_vis_note_cleanout_candidate(
+								buffer, tuple, raw_xmin, res.commit_scn, res.commit_scn_is_bound,
+								xmin_origin, snapshot);
+						} else {
+							/*
+							 * spec-3.4c D4 + F1: opportunistic lazy cleanout
+							 * (hint-style, no WAL; L177 no-wait).  Stamp the page
+							 * slot commit_scn when the overlay says COMMITTED but
+							 * the on-page slot is still ACTIVE.
+							 */
+							Page page = BufferGetPage(buffer);
 
-							if (slot->flags == ITL_FLAG_ACTIVE)
-								(void)cluster_itl_cleanout_lazy(buffer, tuple->t_itl_slot_idx,
-																raw_xmin, res.commit_scn);
+							/* PGRAC: spec-6.12i CP5 -- a horizon-BOUND scn (below-
+							 * horizon verdict) must never be stamped as an exact
+							 * commit_scn: a later reader with a smaller read_scn
+							 * would decide committed-after off the stamp ->
+							 * false-invisible (Rule 8.A).  Bound resolves skip
+							 * the cleanout; the verdict itself already decided
+							 * this read. */
+							if (!res.commit_scn_is_bound && PageHasItl(page)
+								&& tuple->t_itl_slot_idx != CLUSTER_ITL_SLOT_UNALLOCATED
+								&& tuple->t_itl_slot_idx < CLUSTER_ITL_INITRANS_DEFAULT) {
+								ClusterItlSlotData *slot
+									= &ClusterPageGetItlSlots(page)[tuple->t_itl_slot_idx];
+
+								if (slot->flags == ITL_FLAG_ACTIVE)
+									(void)cluster_itl_cleanout_lazy(buffer, tuple->t_itl_slot_idx,
+																	raw_xmin, res.commit_scn);
+							}
 						}
 
 						/*
@@ -2813,6 +2997,11 @@ HeapTupleSatisfiesMVCCInternal(HeapTuple htup, Snapshot snapshot, Buffer buffer)
 							switch (cluster_visibility_decide_by_scn(d1_scn, snapshot->read_scn)) {
 							case CLUSTER_VISIBILITY_VISIBLE:
 								cluster_vis53r97_note_xmin_overlay_verdict_hit();
+								if (cluster_itl_cleanout_batch_active_for(buffer,
+																		  snapshot->read_scn))
+									cluster_vis_note_cleanout_candidate(buffer, tuple, raw_xmin,
+																		d1_scn, d1_is_bound,
+																		d1_origin, snapshot);
 								/* xmin visible via verdict; the remote deleter
 								 * (xmax) side still must be checked before
 								 * answering visible (spec-4.5a G6, mirrors the

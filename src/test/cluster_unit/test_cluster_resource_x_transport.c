@@ -1,23 +1,7 @@
 /*-------------------------------------------------------------------------
- *
- * test_cluster_resource_x_transport.c
- *	  Test transport of exclusive acquisition frames.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_resource_x_transport.c
- *
- * NOTES
- *	  Complete acquisition frames through the original DATA transport
- *	  owner. The LMS object and wire codec are real. PCM/native authority
- *	  and final IC admission are explicit fixture seams, not
- *	  holder-quiescence evidence.
- *
+ * Complete acquisition frames through the original DATA transport owner.
+ * The LMS object and wire codec are real. PCM/native authority and final IC
+ * admission are explicit fixture seams, not holder-quiescence evidence.
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"

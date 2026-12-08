@@ -1,24 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_resource_x_master_done.c
- *	  Test completion of requests at the master.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_resource_x_master_done.c
- *
- * NOTES
- *	  Actual master publication and completion owners. Native C is
- *	  explicit authenticated peer input here; its real producer is tested
- *	  separately.
- *
- *-------------------------------------------------------------------------
- */
+/* Actual master publication and completion owners. Native C is explicit
+	* authenticated peer input here; its real producer is tested separately. */
 #include "test_cluster_resource_x_master_ack_fixture.inc"
 #ifndef DISK_MASTER_DONE_RED
 #include "test_cluster_resource_x_master_done_ingress.inc"

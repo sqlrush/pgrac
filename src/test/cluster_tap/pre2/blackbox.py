@@ -19,6 +19,16 @@ class Dependency(RuntimeError):
     pass
 
 
+def _positive_int_env(name, default):
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    value = int(raw)
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer: {raw}")
+    return value
+
+
 class BlackBox:
     def __init__(self, layout, bindir, profile=None, runner=subprocess.run):
         self.layout, self.bindir, self.profile = layout, Path(bindir), profile
@@ -44,7 +54,8 @@ class BlackBox:
 
     def command(self, tool, argv, *, input=None, check=True, seconds=60):
         binary = self.bindir / tool
-        env = dict(os.environ, LC_ALL="C", PGCONNECT_TIMEOUT="3")
+        connect_timeout = str(_positive_int_env("PGRAC_PRE2_CONNECT_TIMEOUT", 3))
+        env = dict(os.environ, LC_ALL="C", PGCONNECT_TIMEOUT=connect_timeout)
         # pgrac-init resolves these tools via environment before PATH.
         for name in ("INITDB", "PG_CTL", "PG_BASEBACKUP", "PG_CONTROLDATA"):
             env[name] = str(self.bindir / name.lower())
@@ -173,10 +184,12 @@ class BlackBox:
     def finish_initialize(self):
         pass
 
-    def sql(self, node, sql, args=None, check=True):
+    def sql(self, node, sql, args=None, check=True, seconds=None):
+        if seconds is None:
+            seconds = _positive_int_env("PGRAC_PRE2_SQL_TIMEOUT", 10)
         argv = ["-XAtq", "-v", "ON_ERROR_STOP=1", "-h", node["host"], "-p", str(node["port"]),
                 "-d", "postgres", "-v", "pre2_args=" + json.dumps(args or {}, sort_keys=True), "-f", "-"]
-        return self.command("psql", argv, input=sql, check=check, seconds=10)
+        return self.command("psql", argv, input=sql, check=check, seconds=seconds)
 
     def observe(self, op, args):
         entry = self.profile["operations"][op]
@@ -196,7 +209,7 @@ class BlackBox:
         return reply
 
     def shared_start(self):
-        self.phase_budget(60)
+        self.phase_budget(_positive_int_env("PGRAC_PRE2_START_BUDGET", 60))
         state = {"log_offsets": {}, "starts": {}}
         for node in self.layout["nodes"]:
             log = Path(node["logfile"])
@@ -258,7 +271,7 @@ class BlackBox:
                 for line in result.stdout.splitlines() if len(parts := line.split(None, 2)) == 3}
 
     def shared_stop(self, args):
-        self.phase_budget(60)
+        self.phase_budget(_positive_int_env("PGRAC_PRE2_STOP_BUDGET", 60))
         ids = args.get("nodes", [n["id"] for n in self.layout["nodes"]])
         nodes = [n for n in self.layout["nodes"] if n["id"] in ids]
         if not nodes or len(nodes) != len(ids):

@@ -11,6 +11,7 @@
  * This is not a replay of a captured live receipt or a disk durability test.
  *-------------------------------------------------------------------------
  */
+#define TEST_CTRC_CUSTOM_R4_ADMISSION 1
 int ctrc_cleaner_original_main(void);
 #define main ctrc_cleaner_original_main
 #include "test_cluster_ctrc_cleaner.c"

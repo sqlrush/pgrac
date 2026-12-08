@@ -47,13 +47,8 @@
  * src/include/storage/spin.h
  *
  *-------------------------------------------------------------------------
- */
-
-/*
- * PGRAC MODIFICATIONS
- * Modified by: SqlRush <sqlrush@gmail.com>
- *
- * Provide a single nonblocking attempt to acquire a spinlock.
+ 
+ * PGRAC: cluster modifications
  */
 #ifndef SPIN_H
 #define SPIN_H

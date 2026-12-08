@@ -1,22 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_first_fill_hot_block.c
- *	  Test the native first-fill pause point.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_first_fill_hot_block.c
- *
- * NOTES
- *	  Exercise the actual optional pause in the native page test module.
- *
- *-------------------------------------------------------------------------
- */
+/* Exercise the actual optional pause in the native page test module. */
 #include "postgres.h"
 #include <stdarg.h>
 #include "fmgr.h"

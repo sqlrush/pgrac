@@ -1,25 +1,6 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_native_acquire_intent.c
- *	  Test capture and ownership of buffer acquisition intents.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_native_acquire_intent.c
- *
- * NOTES
- *	  Real bufmgr acquisition capture, snapshots and ownership
- *	  reservations. PGPROC, private pins and admission observations are
- *	  explicit environment leaves. Captured identity is never a grant, IO
- *	  permission or native C.
- *
- *-------------------------------------------------------------------------
- */
+/* Real bufmgr acquisition capture, snapshots and ownership reservations.
+ * PGPROC, private pins and admission observations are explicit environment
+ * leaves. Captured identity is never a grant, IO permission or native C. */
 int native_acquire_legacy_main(void);
 #define main native_acquire_legacy_main
 #include "test_cluster_pcm_own.c"

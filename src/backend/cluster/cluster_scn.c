@@ -527,7 +527,7 @@ scn_record_observe_bump(void)
 	 *
 	 *   Q3.2 semantic:  this site = "cross-node SCN real advance"
 	 *   (CAS-Lamport bump succeeded).  NOT envelope_observe_scn
-	 *   entry (an idle heartbeat without an SCN advance does not refresh the timestamp).
+	 *   entry (idle heartbeat with no SCN advance 不刷新).
 	 *
 	 *   Race tolerated:  if concurrent observe overlaps,either
 	 *   ordering yields acceptable race results (each successful

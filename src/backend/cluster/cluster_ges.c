@@ -2733,6 +2733,7 @@ ges_send_request_opcode_and_wait(const struct ClusterResId *resid, uint32 lockmo
 	int effective_timeout_ms;
 	uint32 reject_reason;
 	int attempt;
+	int retransmits_sent;
 	int backoff_ms;
 	int max_attempts;
 	bool perpetual;
@@ -3192,6 +3193,7 @@ ges_send_request_opcode_and_wait(const struct ClusterResId *resid, uint32 lockmo
 		pg_atomic_fetch_add_u64(&cluster_ges_state->request_defer_count, 1);
 
 	attempt = 0;
+	retransmits_sent = 0;
 	backoff_ms = 100;
 	warned_starvation = false;
 	debug1_starvation_fired = false;
@@ -3306,7 +3308,7 @@ ges_send_request_opcode_and_wait(const struct ClusterResId *resid, uint32 lockmo
 			continue;
 		}
 
-		if (!perpetual && max_attempts > 0 && attempt > max_attempts) {
+		if (!perpetual && max_attempts > 0 && retransmits_sent >= max_attempts) {
 			/* Retransmission exhaustion is not a terminal lock verdict. The
 			 * original waiter still owns this request; only its existing deadline
 			 * or another explicit terminal condition can abandon it. */
@@ -3341,22 +3343,17 @@ ges_send_request_opcode_and_wait(const struct ClusterResId *resid, uint32 lockmo
 			warned_starvation = true;
 		}
 
-		/* Re-enqueue request — receiver dedup HTAB suppresses double-grant. */
-		if (!cluster_grd_outbound_enqueue_backend_request((uint32)master, &req, sizeof(req))) {
-			if (hw_grant != NULL)
-				cluster_ges_hw_grant_abandon(hw_grant);
-			else
-				cluster_ges_reply_wait_delete(&key);
-			ConditionVariableCancelSleep();
-			cluster_xp_end(&xp_wait);	 /* PGRAC: spec-5.59 D2 profiling */
-			cluster_xp_end(&xp_enqueue); /* PGRAC: spec-5.59 D2 profiling */
-			cluster_ges_timeout_detail_set(CLUSTER_GES_TSRC_OUTBOUND_RING_FULL, master,
-										   ges_forens_elapsed_ms(forens_start), attempt, -1,
-										   effective_timeout_ms);
-			return GES_REJECT_REASON_WORK_QUEUE_FULL;
+		/* Re-enqueue request -- receiver dedup HTAB suppresses double-grant.
+		 * The initial request may already be in flight on the master, so a
+		 * transiently full local outbound ring on retransmit must not abandon
+		 * the waiter or escalate into a lock error; skip this retransmit
+		 * without consuming the send budget and keep waiting under the
+		 * existing backoff/deadline. */
+		if (cluster_grd_outbound_enqueue_backend_request((uint32)master, &req, sizeof(req))) {
+			retransmits_sent++;
+			if (cluster_ges_state != NULL)
+				pg_atomic_fetch_add_u64(&cluster_ges_state->request_defer_count, 1);
 		}
-		if (cluster_ges_state != NULL)
-			pg_atomic_fetch_add_u64(&cluster_ges_state->request_defer_count, 1);
 
 		/* Exponential backoff capped at 1600ms (also matches caller wait
 		 * tick used by perpetual mode). */
@@ -3988,9 +3985,15 @@ ges_release_send_owned(const struct ClusterResId *resid, const struct ClusterGrd
 				backoff_ms = backoff_ms < 1600 ? backoff_ms * 2 : 1600;
 				continue;
 			}
-			if (!perpetual && max_attempts > 0 && attempt > max_attempts) {
-				return GES_REJECT_REASON_TIMEOUT;
-			}
+			/*
+			 * RELEASE never queues behind lock conflicts on the master,
+			 * bypasses the dedup table, and removes only the exact 4-tuple
+			 * (node_id, procno, cluster_epoch, request_id) grant instance.
+			 * Keep retransmitting at the capped 1600ms backoff until the ACK
+			 * arrives or the deadline/route/readiness guards terminate the
+			 * wait; max_attempts remains the HC54 starvation-warning
+			 * threshold.
+			 */
 
 			/* HC54 priority starvation observability — two one-shot events
 			 * per release cycle (spec-2.27 §1 line 222 + F3 symmetry with
@@ -4013,11 +4016,13 @@ ges_release_send_owned(const struct ClusterResId *resid, const struct ClusterGrd
 				warned_starvation = true;
 			}
 
-			if (!cluster_grd_outbound_enqueue_backend_request((uint32)master, &req, sizeof(req))) {
-				return GES_REJECT_REASON_WORK_QUEUE_FULL;
+			/* The initial RELEASE may already be in flight on the master, so a
+			 * transiently full local outbound ring on retransmit must not
+			 * abandon the ACK wait; skip this retransmit and keep waiting. */
+			if (cluster_grd_outbound_enqueue_backend_request((uint32)master, &req, sizeof(req))) {
+				if (cluster_ges_state != NULL)
+					pg_atomic_fetch_add_u64(&cluster_ges_state->reply_defer_count, 1);
 			}
-			if (cluster_ges_state != NULL)
-				pg_atomic_fetch_add_u64(&cluster_ges_state->reply_defer_count, 1);
 
 			backoff_ms = backoff_ms < 1600 ? backoff_ms * 2 : 1600;
 		}

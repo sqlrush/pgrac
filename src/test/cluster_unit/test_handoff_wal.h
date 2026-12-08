@@ -1,23 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_handoff_wal.h
- *	  Expose the WAL handoff test fixture.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_handoff_wal.h
- *
- * NOTES
- *	  Host WAL insertion fixture. The transport captures the assembled
- *	  record.
- *
- *-------------------------------------------------------------------------
- */
+/* Host WAL insertion fixture. The transport captures the assembled record. */
 #ifndef TEST_HANDOFF_WAL_H
 #define TEST_HANDOFF_WAL_H
 #include "access/xlogreader.h"

@@ -1,3 +1,4 @@
+# PGRAC: cluster build integration
 #-------------------------------------------------------------------------
 #
 # Makefile--
@@ -7,10 +8,6 @@
 #    src/backend/access/heap/Makefile
 #
 #-------------------------------------------------------------------------
-
-# PGRAC MODIFICATIONS
-# Modified by: SqlRush <sqlrush@gmail.com>
-# Rebuild heap I/O when the content trace layout changes.
 
 subdir = src/backend/access/heap
 top_builddir = ../../../..

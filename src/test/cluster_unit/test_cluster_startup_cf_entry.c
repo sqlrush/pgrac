@@ -9,6 +9,8 @@
 #include "cluster/cluster_config_members.h"
 #include "storage/latch.h"
 #include "storage/lwlock.h"
+#include "utils/timestamp.h"
+#include "cluster/cluster_startup_phase.h"
 #include "../../backend/cluster/cluster_control_root_private.h"
 
 /* Reuse leaf fixtures without replacing the CF owner or shared registry. */
@@ -64,13 +66,30 @@ static ClusterWalStartupImage clusterStartupWriter, entry_selected;
 static bool clusterStartupWriterSelected, clusterStartupWriterBound, clusterStartupWriterInstalled;
 static EndOfWalRecoveryInfo input;
 static unsigned entry_waits, entry_resets, entry_ack_at, entry_root_calls;
+static unsigned entry_read_calls, entry_route_calls, entry_prepare_calls;
 static unsigned entry_config_calls;
 static unsigned entry_registry_reads;
+static unsigned entry_log_count;
 static bool entry_ack_on_reset, entry_lost_latch;
 static bool entry_ack_on_service, entry_service_consumed;
+static bool entry_allow_root_wait;
+static bool entry_wait_forever_transient;
+static ClusterControlRootResult entry_read_returns[6];
+static ClusterControlRootResult entry_route_returns[6];
+static ClusterControlRootResult entry_prepare_returns[6];
+static TimestampTz entry_phase3_deadline;
+int cluster_phase3_timeout = 600;
 static int entry_level, entry_code;
 static XLogRecPtr entry_output;
 static void (*entry_on_wait)(void);
+static TimestampTz entry_phase3_deadline;
+
+TimestampTz cluster_phase3_startup_deadline(void);
+TimestampTz
+cluster_phase3_startup_deadline(void)
+{
+	return entry_phase3_deadline;
+}
 
 void
 cluster_lock_owners_service_poll(void)
@@ -100,6 +119,8 @@ bool
 errstart(int level, const char *domain pg_attribute_unused())
 {
 	entry_level = level;
+	if (level == LOG)
+		++entry_log_count;
 	return level >= ERROR;
 }
 void
@@ -150,7 +171,8 @@ WaitLatch(Latch *latch, int events, long timeout, uint32 event)
 	UT_ASSERT_EQ(timeout, 20);
 	UT_ASSERT_EQ(event, WAIT_EVENT_CLUSTER_STARTUP_PHASE_3);
 	UT_ASSERT(!entry_native_lock && CritSectionCount == 0 && control_locked == NULL);
-	UT_ASSERT_EQ(entry_root_calls | entry_config_calls, 0);
+	if (!entry_allow_root_wait)
+		UT_ASSERT_EQ(entry_root_calls | entry_config_calls, 0);
 	UT_ASSERT(entry_resets > entry_waits);
 	if (++entry_waits > 8)
 		ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("fixture exceeded eight wakes")));
@@ -195,25 +217,54 @@ ClusterControlRootResult
 cluster_control_root_v3_startup_read_writer(const ClusterControlRootIdentity *identity,
 											const uint8 uuid[16], ClusterWalStartupImage *out)
 {
+	ClusterControlRootResult r;
+
 	entry_assert_root_context(identity, uuid);
-	*out = entry_selected;
-	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+	if (entry_wait_forever_transient)
+		r = entry_read_returns[0];
+	else
+		r = entry_read_calls < lengthof(entry_read_returns) ? entry_read_returns[entry_read_calls]
+															: CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+	++entry_read_calls;
+	if (r == CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		*out = entry_selected;
+	return r;
 }
 ClusterControlRootResult
 cluster_control_root_v3_startup_route_writer(const ClusterControlRootIdentity *identity,
 											 const uint8 uuid[16], ClusterWalStartupImage *out)
 {
+	ClusterControlRootResult r;
+
 	entry_assert_root_context(identity, uuid);
-	*out = entry_selected;
-	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+	if (entry_wait_forever_transient)
+		r = entry_route_returns[0];
+	else
+		r = entry_route_calls < lengthof(entry_route_returns)
+				? entry_route_returns[entry_route_calls]
+				: CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+	++entry_route_calls;
+	if (r == CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		*out = entry_selected;
+	return r;
 }
 ClusterControlRootResult
 cluster_wal_writer_startup_prepare(const ClusterControlRootIdentity *identity, const uint8 uuid[16],
 								   XLogRecPtr *first)
 {
+	ClusterControlRootResult r;
+
 	entry_assert_root_context(identity, uuid);
-	*first = entry_selected.first_segment_lsn;
-	return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+	if (entry_wait_forever_transient)
+		r = entry_prepare_returns[0];
+	else
+		r = entry_prepare_calls < lengthof(entry_prepare_returns)
+				? entry_prepare_returns[entry_prepare_calls]
+				: CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+	++entry_prepare_calls;
+	if (r == CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+		*first = entry_selected.first_segment_lsn;
+	return r;
 }
 bool
 cluster_wal_writer_startup_binding_present(void)
@@ -267,15 +318,23 @@ entry_fixture(bool recovery)
 	g_seven_result = CLUSTER_LOCK_ACQUIRE_FAIL_TIMEOUT;
 	fail_after_publication = true;
 	entry_waits = entry_resets = entry_root_calls = entry_config_calls = 0;
-	entry_registry_reads = 0;
+	entry_read_calls = entry_route_calls = entry_prepare_calls = 0;
+	entry_registry_reads = entry_log_count = 0;
 	entry_ack_on_reset = entry_lost_latch = false;
 	entry_ack_on_service = entry_service_consumed = false;
+	entry_allow_root_wait = entry_wait_forever_transient = false;
+	memset(entry_read_returns, 0, sizeof(entry_read_returns));
+	memset(entry_route_returns, 0, sizeof(entry_route_returns));
+	memset(entry_prepare_returns, 0, sizeof(entry_prepare_returns));
+	entry_phase3_deadline = 0;
+	cluster_phase3_timeout = 600;
 	entry_level = entry_code = 0;
 	entry_output = InvalidXLogRecPtr;
 	entry_native_lock = false;
 	entry_authority = true;
 	entry_ack_at = 3;
 	entry_on_wait = NULL;
+	entry_phase3_deadline = 0;
 	InRecovery = recovery;
 	ArchiveRecoveryRequested = false;
 	ShutdownRequestPending = false;
@@ -808,6 +867,183 @@ UT_TEST(startup_cf_owner_service_ack_finishes_original_cf_receipt)
 	entry_cleanup(ShareLock, cookie);
 }
 
+UT_TEST(startup_writer_begin_retries_cas_conflict_and_reconfig_wait_across_steps)
+{
+	ClusterControlRootResult transient[]
+		= { CLUSTER_CONTROL_ROOT_CAS_CONFLICT, CLUSTER_CONTROL_ROOT_RECONFIG_WAIT };
+
+	for (unsigned k = 0; k < lengthof(transient); k++) {
+		for (unsigned step = 0; step < 3; step++) {
+			entry_fixture(false);
+			entry_ack_at = 0;
+			entry_allow_root_wait = true;
+			entry_phase3_deadline = owner_clock + INT64CONST(30000000);
+			if (step == 0) {
+				entry_read_returns[0] = transient[k];
+				entry_read_returns[1] = transient[k];
+			} else if (step == 1) {
+				entry_route_returns[0] = transient[k];
+				entry_route_returns[1] = transient[k];
+			} else {
+				entry_prepare_returns[0] = transient[k];
+				entry_prepare_returns[1] = transient[k];
+			}
+			UT_ASSERT(entry_call());
+			UT_ASSERT(clusterStartupWriterBound);
+			UT_ASSERT_EQ(entry_output, entry_selected.first_segment_lsn);
+			UT_ASSERT_EQ(entry_read_calls, step == 0 ? 3 : 1);
+			UT_ASSERT_EQ(entry_route_calls, step == 1 ? 3 : 1);
+			UT_ASSERT_EQ(entry_prepare_calls, step == 2 ? 3 : 1);
+			UT_ASSERT_EQ(entry_waits, 2);
+			UT_ASSERT_EQ(entry_log_count, 1);
+			UT_ASSERT(entry_level < ERROR);
+			UT_ASSERT(!cluster_cf_held(ShareLock) && !cluster_cf_held(ExclusiveLock));
+		}
+	}
+}
+
+UT_TEST(startup_writer_begin_stops_retrying_at_phase3_deadline)
+{
+	ClusterControlRootResult transient[]
+		= { CLUSTER_CONTROL_ROOT_CAS_CONFLICT, CLUSTER_CONTROL_ROOT_RECONFIG_WAIT };
+
+	for (unsigned k = 0; k < lengthof(transient); k++) {
+		entry_fixture(false);
+		entry_ack_at = 0;
+		entry_allow_root_wait = true;
+		entry_wait_forever_transient = true;
+		entry_read_returns[0] = transient[k];
+		entry_phase3_deadline = owner_clock + INT64CONST(3000000);
+		UT_ASSERT(!entry_call());
+		UT_ASSERT(!clusterStartupWriterBound);
+		UT_ASSERT_EQ(entry_level, FATAL);
+		UT_ASSERT_EQ(entry_code, ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE);
+		UT_ASSERT_EQ(entry_waits, 3);
+		UT_ASSERT_EQ(entry_read_calls, 4);
+		UT_ASSERT_EQ(entry_route_calls | entry_prepare_calls, 0);
+		UT_ASSERT_EQ(entry_log_count, 1);
+	}
+	/* When cluster_phase3_startup_deadline() is unset (0), cluster_phase3_timeout bounds retries. */
+	entry_fixture(false);
+	entry_ack_at = 0;
+	entry_allow_root_wait = true;
+	entry_wait_forever_transient = true;
+	entry_read_returns[0] = CLUSTER_CONTROL_ROOT_CAS_CONFLICT;
+	entry_phase3_deadline = 0;
+	cluster_phase3_timeout = 2;
+	UT_ASSERT(!entry_call());
+	UT_ASSERT(!clusterStartupWriterBound);
+	UT_ASSERT_EQ(entry_level, FATAL);
+	UT_ASSERT_EQ(entry_code, ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE);
+	UT_ASSERT_EQ(entry_waits, 2);
+	UT_ASSERT_EQ(entry_read_calls, 3);
+	UT_ASSERT_EQ(entry_route_calls | entry_prepare_calls, 0);
+	UT_ASSERT_EQ(entry_log_count, 1);
+}
+
+UT_TEST(startup_writer_begin_hard_errors_fail_immediately_without_retry)
+{
+	ClusterControlRootResult hard[]
+		= { CLUSTER_CONTROL_ROOT_STALE_TOKEN,	   CLUSTER_CONTROL_ROOT_IDENTITY_MISMATCH,
+			CLUSTER_CONTROL_ROOT_IO_ERROR,		   CLUSTER_CONTROL_ROOT_RELEASE_UNCERTAIN,
+			CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT, CLUSTER_CONTROL_ROOT_LIFECYCLE_INVALID };
+
+	for (unsigned i = 0; i < lengthof(hard); i++) {
+		for (unsigned step = 0; step < 3; step++) {
+			entry_fixture(false);
+			entry_ack_at = 0;
+			entry_allow_root_wait = true;
+			entry_phase3_deadline = owner_clock + INT64CONST(30000000);
+			if (step == 0)
+				entry_read_returns[0] = hard[i];
+			else if (step == 1)
+				entry_route_returns[0] = hard[i];
+			else
+				entry_prepare_returns[0] = hard[i];
+			UT_ASSERT(!entry_call());
+			UT_ASSERT(!clusterStartupWriterBound);
+			UT_ASSERT_EQ(entry_level, FATAL);
+			UT_ASSERT_EQ(entry_code, ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE);
+			UT_ASSERT_EQ(entry_waits, 0);
+			UT_ASSERT_EQ(entry_log_count, 0);
+			UT_ASSERT_EQ(entry_read_calls, 1);
+			UT_ASSERT_EQ(entry_route_calls, step >= 1 ? 1 : 0);
+			UT_ASSERT_EQ(entry_prepare_calls, step >= 2 ? 1 : 0);
+		}
+	}
+}
+
+UT_TEST(startup_writer_begin_honors_shutdown_interrupt_during_cas_retry)
+{
+	volatile bool exited = false;
+
+	entry_fixture(false);
+	entry_ack_at = 0;
+	entry_allow_root_wait = true;
+	entry_phase3_deadline = owner_clock + INT64CONST(30000000);
+	entry_read_returns[0] = CLUSTER_CONTROL_ROOT_CAS_CONFLICT;
+	entry_on_wait = entry_shutdown;
+	startup_fixture_exit_hook = entry_owner_exit;
+	startup_fixture_armed = true;
+	if (sigsetjmp(startup_fixture_exit, 1) == 0)
+		UT_ASSERT(!entry_call());
+	else
+		exited = true;
+	UT_ASSERT(exited);
+	UT_ASSERT_EQ(startup_fixture_exit_code, 1);
+	UT_ASSERT_EQ(entry_waits, 1);
+	UT_ASSERT_EQ(entry_read_calls, 1);
+	UT_ASSERT_EQ(entry_route_calls | entry_prepare_calls, 0);
+	UT_ASSERT(!clusterStartupWriterBound);
+	PG_exception_stack = NULL;
+	error_context_stack = NULL;
+	proc_exit_inprogress = shutdown_requested = false;
+	startup_fixture_armed = false;
+	startup_fixture_exit_hook = NULL;
+	entry_on_wait = NULL;
+}
+
+UT_TEST(startup_cf_transient_ges_congestion_retries_and_respects_deadline)
+{
+	static const ClusterGesTimeoutSrc transient[]
+		= { CLUSTER_GES_TSRC_REPLY_WAIT_TABLE_FULL,	   CLUSTER_GES_TSRC_MASTER_WAIT_QUEUE_FULL,
+			CLUSTER_GES_TSRC_OUTBOUND_RING_FULL,	   CLUSTER_GES_TSRC_RETRANSMIT_EXHAUSTED,
+			CLUSTER_GES_TSRC_MASTER_REJECT_QUEUE_FULL, CLUSTER_GES_TSRC_MASTER_REJECT_TIMEOUT };
+
+	for (unsigned i = 0; i < lengthof(transient); ++i) {
+		uint64 cookie;
+
+		entry_fixture(false);
+		g_timeout_detail.source = transient[i];
+		cookie = entry_timeout(ShareLock);
+		UT_ASSERT(entry_call());
+		UT_ASSERT_EQ(entry_waits, 3);
+		UT_ASSERT_EQ(entry_output, 16777216);
+		UT_ASSERT(clusterStartupWriterBound);
+		entry_cleanup(ShareLock, cookie);
+	}
+
+	/* Exceeding phase-3 startup deadline stops retrying transient congestion. */
+	{
+		ClusterCfAttemptObservation observed;
+		uint64 before;
+
+		entry_fixture(false);
+		g_timeout_detail.source = CLUSTER_GES_TSRC_OUTBOUND_RING_FULL;
+		fail_after_publication = false;
+		before = cluster_cf_attempt_sequence();
+		UT_ASSERT(!cluster_cf_lock(ShareLock));
+		UT_ASSERT(cluster_cf_last_attempt_since(before, &observed));
+		UT_ASSERT(cluster_cf_attempt_wait_slice(&observed));
+		entry_phase3_deadline = owner_clock;
+		{
+			bool logged = false;
+			ClusterCfAttemptObservation waiting = { 0 };
+			UT_ASSERT(!ClusterCfConsumerWaitSlice(before, "startup_writer", "read", 0, &logged,
+												  &waiting));
+		}
+	}
+}
 int
 main(void)
 {
@@ -818,7 +1054,7 @@ main(void)
 	pg_atomic_init_u64(&owner_proc.cluster_grd_redeclare_acked_epoch, 0);
 	cluster_control_request_shmem_init();
 	retire_driver = cluster_control_request_driver_start();
-	UT_PLAN(13);
+	UT_PLAN(18);
 	UT_RUN(startup_cf_timeout_waits_for_exact_completion_before_begin);
 	UT_RUN(startup_cf_completion_does_not_preserve_changed_native_input);
 	UT_RUN(startup_cf_unsafe_native_context_never_takes_a_registry_lock);
@@ -832,6 +1068,11 @@ main(void)
 	UT_RUN(startup_cf_hard_error_keeps_original_cleanup_and_error);
 	UT_RUN(startup_cf_original_startup_termination_retains_shared_responsibility);
 	UT_RUN(startup_cf_owner_service_ack_finishes_original_cf_receipt);
+	UT_RUN(startup_writer_begin_retries_cas_conflict_and_reconfig_wait_across_steps);
+	UT_RUN(startup_writer_begin_stops_retrying_at_phase3_deadline);
+	UT_RUN(startup_writer_begin_hard_errors_fail_immediately_without_retry);
+	UT_RUN(startup_writer_begin_honors_shutdown_interrupt_during_cas_retry);
+	UT_RUN(startup_cf_transient_ges_congestion_retries_and_respects_deadline);
 	UT_DONE();
 	return ut_failed_count != 0;
 }

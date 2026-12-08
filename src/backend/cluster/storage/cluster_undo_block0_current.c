@@ -27,6 +27,7 @@
 #include "cluster/cluster_qvotec.h"
 #include "cluster/cluster_semantic_activation.h"
 #include "cluster/cluster_terminal_ref_census.h"
+#include "cluster/cluster_tt_slot.h"
 #include "cluster/cluster_undo_resid.h"
 #include "cluster/cluster_undo_retention.h"
 #include "cluster/cluster_undo_segment.h"
@@ -2369,6 +2370,48 @@ current_recycle_resident_identity(const char page[BLCKSZ], const ClusterUndoBloc
 		   && current_reuse_page_identity(page, key, generation, header->segment_state);
 }
 
+/*
+ * PGRAC: verify that an already-RECYCLABLE block0 header's committed TT slots
+ * are bounded either by this cycle's recorded recycle horizon or by the
+ * caller's current horizon before syncing RECYCLABLE into resident memory.
+ */
+static bool
+current_recycle_already_covered(const UndoSegmentHeaderData *disk, SCN horizon, bool *need_note)
+{
+	SCN max_committed_scn = InvalidScn;
+	SCN recorded;
+	bool has_committed = false;
+	int i;
+
+	*need_note = false;
+	if (disk == NULL || !SCN_VALID(horizon))
+		return false;
+	for (i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
+		const TTSlot *slot = &disk->tt_slots[i];
+
+		if (slot->status == TT_SLOT_ACTIVE)
+			return false;
+		if (slot->status != TT_SLOT_COMMITTED)
+			continue;
+		if (!SCN_VALID(slot->commit_scn))
+			return false;
+		if (!has_committed || scn_time_cmp(slot->commit_scn, max_committed_scn) > 0) {
+			max_committed_scn = slot->commit_scn;
+			has_committed = true;
+		}
+	}
+	if (!has_committed)
+		return true;
+	recorded = cluster_tt_slot_max_recycle_horizon();
+	if (SCN_VALID(recorded) && scn_time_cmp(max_committed_scn, recorded) <= 0)
+		return true;
+	if (scn_time_cmp(max_committed_scn, horizon) <= 0) {
+		*need_note = true;
+		return true;
+	}
+	return false;
+}
+
 ClusterUndoBlock0RecycleResult
 cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0LogicalKey *key,
 													 SCN horizon, uint64 expected_epoch,
@@ -2479,6 +2522,14 @@ cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0Logi
 			goto recycle_done;
 		}
 		if (current_reuse_page_identity(disk_block.data, key, observed.value, SEGMENT_RECYCLABLE)) {
+			bool need_note = false;
+
+			if (!current_recycle_already_covered(disk, horizon, &need_note)) {
+				recycle_result = CLUSTER_UNDO_BLOCK0_RECYCLE_RETAINED;
+				goto recycle_done;
+			}
+			if (need_note)
+				cluster_tt_slot_note_gated_recycle_horizon(horizon);
 			if (memcmp(disk_block.data, resident_page, BLCKSZ) != 0)
 				cluster_undo_block0_flush_sync(&pin, disk_block.data, InvalidXLogRecPtr, false);
 			recycle_result = CLUSTER_UNDO_BLOCK0_RECYCLE_ALREADY;
@@ -2516,6 +2567,14 @@ cluster_undo_block0_current_live_owner_recycle_exact(const ClusterUndoBlock0Logi
 														(uint8)SEGMENT_RECYCLABLE);
 		if (XLogRecPtrIsInvalid(recycle_lsn))
 			goto recycle_done;
+		/*
+		 * PGRAC: publish the recycle horizon while the exact current-X owner
+		 * and exclusive block0 pin still exclude segment rebirth.  Every slot
+		 * has passed the retention and handoff gates above; publishing before
+		 * RECYCLABLE becomes visible prevents a concurrent reuse from erasing
+		 * slots ahead of the monotonic bound.
+		 */
+		cluster_tt_slot_note_gated_recycle_horizon(horizon);
 		cluster_undo_block0_flush_sync(&pin, successor_block.data, recycle_lsn, false);
 		recycle_result = CLUSTER_UNDO_BLOCK0_RECYCLE_ADVANCED;
 

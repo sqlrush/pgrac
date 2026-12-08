@@ -1,23 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * cluster_catalog_trace.c
- *	  Log catalog tuple observations for selected relations.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/backend/cluster/cluster_catalog_trace.c
- *
- * NOTES
- *	  Passive relation-OID catalog logging. Never resolves authority or
- *	  changes tuples.
- *
- *-------------------------------------------------------------------------
- */
+/* Passive relation-OID catalog logging. Never resolves authority or changes tuples. */
 #include "postgres.h"
 #include "access/htup_details.h"
 #include "catalog/pg_class.h"

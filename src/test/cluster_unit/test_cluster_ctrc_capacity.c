@@ -14,6 +14,7 @@
  */
 int ctrc_fixture_main(void);
 #define main ctrc_fixture_main
+#define TEST_CTRC_CUSTOM_R4_ADMISSION 1
 #include "test_cluster_ctrc_cleaner.c"
 #undef main
 

@@ -14,6 +14,8 @@
  */
 #include "postgres.h"
 #include "cluster/cluster_config_members.h"
+#include "cluster/cluster_conf.h"
+#include "cluster/cluster_cssd.h"
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_ic.h"
 #include "cluster/cluster_ic_router.h"
@@ -42,6 +44,37 @@ static ClusterICMsgTypeInfo registered;
 static bool profile_error, send_error;
 static ClusterConfigMountProof mount_proof;
 static bool local_profile_available = true, local_profile_changed;
+static bool stub_configured_nodes[CLUSTER_MAX_NODES];
+static ClusterCssdPeerState stub_cssd_state[CLUSTER_MAX_NODES];
+
+const ClusterNodeInfo *
+cluster_conf_lookup_node(int32 id)
+{
+	static const ClusterNodeInfo marker;
+
+	return (id >= 0 && id < CLUSTER_MAX_NODES && stub_configured_nodes[id]) ? &marker : NULL;
+}
+ClusterCssdPeerState
+cluster_cssd_get_peer_state(int32 peer_id)
+{
+	if (peer_id < 0 || peer_id >= CLUSTER_MAX_NODES)
+		return CLUSTER_CSSD_PEER_UNKNOWN;
+	return stub_cssd_state[peer_id];
+}
+const char *
+cluster_cssd_peer_state_to_string(ClusterCssdPeerState s)
+{
+	switch (s) {
+	case CLUSTER_CSSD_PEER_ALIVE:
+		return "ALIVE";
+	case CLUSTER_CSSD_PEER_SUSPECTED:
+		return "SUSPECTED";
+	case CLUSTER_CSSD_PEER_DEAD:
+		return "DEAD";
+	default:
+		return "UNKNOWN";
+	}
+}
 
 void
 cluster_shared_config_mount_publish(const ClusterConfigMountProof *proof)
@@ -735,10 +768,51 @@ UT_TEST(mount_own_value_contradiction_is_mismatch)
 	UT_ASSERT_EQ(cluster_config_members_mount_status(), CLUSTER_CONFIG_MOUNT_MISMATCH);
 }
 
+UT_TEST(format_missing_peers_reports_dead_and_unadmitted_members)
+{
+	char buf[256];
+	uint64 admitted = 0;
+
+	reset();
+	cluster_node_id = 1;
+	memset(stub_configured_nodes, 0, sizeof(stub_configured_nodes));
+	for (int i = 0; i < 4; i++) {
+		stub_configured_nodes[i] = true;
+		stub_cssd_state[i] = CLUSTER_CSSD_PEER_ALIVE;
+	}
+	member_available = true;
+	live.admitted_members_lo = 0x0f;
+	live.admitted_members_hi = 0;
+
+	UT_ASSERT_EQ(cluster_config_members_format_missing_peers(buf, sizeof(buf), &admitted), 0);
+	UT_ASSERT_EQ(admitted, UINT64_C(0x0f));
+	UT_ASSERT(strstr(buf, "none") != NULL);
+
+	/* P2 topology: node0 DEAD and absent from admitted_members. */
+	stub_cssd_state[0] = CLUSTER_CSSD_PEER_DEAD;
+	live.admitted_members_lo = 0x0e;
+	UT_ASSERT_EQ(cluster_config_members_format_missing_peers(buf, sizeof(buf), &admitted), 1);
+	UT_ASSERT_EQ(admitted, UINT64_C(0x0e));
+	UT_ASSERT(strstr(buf, "node0(DEAD,not_admitted)") != NULL);
+
+	/* P1 topology: node1/2/3 DEAD while node0 is alone with unavailable snapshot. */
+	cluster_node_id = 0;
+	stub_cssd_state[0] = CLUSTER_CSSD_PEER_ALIVE;
+	stub_cssd_state[1] = CLUSTER_CSSD_PEER_DEAD;
+	stub_cssd_state[2] = CLUSTER_CSSD_PEER_SUSPECTED;
+	stub_cssd_state[3] = CLUSTER_CSSD_PEER_DEAD;
+	member_available = false;
+	UT_ASSERT_EQ(cluster_config_members_format_missing_peers(buf, sizeof(buf), &admitted), 3);
+	UT_ASSERT_EQ(admitted, UINT64_C(0));
+	UT_ASSERT(strstr(buf, "node1(DEAD)") != NULL);
+	UT_ASSERT(strstr(buf, "node2(SUSPECTED)") != NULL);
+	UT_ASSERT(strstr(buf, "node3(DEAD)") != NULL);
+}
+
 int
 main(void)
 {
-	UT_PLAN(27);
+	UT_PLAN(28);
 	UT_RUN(mount_pending_is_not_active_mismatch);
 	UT_RUN(mount_mismatch_is_not_missing_evidence);
 	UT_RUN(mount_stale_identity_and_missing_profile_are_not_match);
@@ -766,6 +840,7 @@ main(void)
 	UT_RUN(cancel_and_role_guard);
 	UT_RUN(register_control_owner);
 	UT_RUN(ingress_error_retires_observation);
+	UT_RUN(format_missing_peers_reports_dead_and_unadmitted_members);
 	UT_DONE();
 	return ut_failed_count ? 1 : 0;
 }

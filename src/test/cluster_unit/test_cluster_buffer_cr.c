@@ -24,6 +24,7 @@
 #include <stdlib.h>
 
 #include "cluster/cluster_pcm_lock.h"
+#include "cluster/cluster_gcs.h"
 #include "cluster/cluster_content_trace.h"
 #include "cluster/cluster_ko.h"
 #include "cluster/cluster_ic.h"
@@ -33,6 +34,7 @@
 #include "pgstat.h"
 #include "catalog/pg_class.h"
 #include "executor/instrument.h"
+#include "storage/backendid.h"
 #include "storage/smgr.h"
 #include "storage/buf_internals.h"
 #include "storage/shmem.h"
@@ -64,6 +66,22 @@ bool cluster_enabled;
 bool cluster_read_scache = true;
 bool cluster_recmerge_window_active;
 int cluster_pcm_grd_max_entries;
+BackendId MyBackendId = 1;
+static int fake_gcs_master_node;
+static int (*master_lookup_hook)(BufferTag tag);
+static unsigned ioop_evict_count;
+static bool allow_s_eviction_observation;
+static unsigned s_eviction_release_count;
+static unsigned aux_remote_s_eviction_release_count;
+static bool cluster_bufmgr_aux_remote_s_victim_exhausted;
+
+int
+cluster_gcs_lookup_master(BufferTag tag)
+{
+	if (master_lookup_hook != NULL)
+		return master_lookup_hook(tag);
+	return fake_gcs_master_node;
+}
 ClusterConf *ClusterConfShmem;
 static ClusterConf pcm_conf;
 sigjmp_buf *PG_exception_stack;
@@ -471,13 +489,21 @@ cluster_pcm_lock_retire_evicted_s(const BufferTag *tag, int32 buffer_id, PcmLock
 {
 	UT_ASSERT(buffer_id >= 0 && buffer_id < NBuffers);
 	UT_ASSERT(!BufferTagsEqual(tag, &GetBufferDescriptor(buffer_id)->tag));
-	UT_ASSERT_EQ(mode, PCM_STATE_N);
+	UT_ASSERT(mode == PCM_STATE_N || (allow_s_eviction_observation && mode == PCM_STATE_S));
 }
 
 void
-cluster_pcm_lock_release_saved_tag_for_eviction(BufferTag tag pg_attribute_unused(),
-												PcmLockMode mode pg_attribute_unused())
+cluster_pcm_lock_release_saved_tag_for_eviction(BufferTag tag, PcmLockMode mode)
 {
+	if (allow_s_eviction_observation && mode == PCM_LOCK_MODE_S) {
+		s_eviction_release_count++;
+		if (MyBackendId == InvalidBackendId) {
+			int master = cluster_gcs_lookup_master(tag);
+			if (master < 0 || master != cluster_node_id)
+				aux_remote_s_eviction_release_count++;
+		}
+		return;
+	}
 	UT_ASSERT(false); /* All test descriptors own N, never a current S/X grant. */
 }
 
@@ -671,8 +697,11 @@ ScheduleBufferTagForWriteback(WritebackContext *wb pg_attribute_unused(),
 
 void
 pgstat_count_io_op(IOObject object pg_attribute_unused(), IOContext context pg_attribute_unused(),
-				   IOOp op pg_attribute_unused())
-{}
+				   IOOp op)
+{
+	if (op == IOOP_EVICT)
+		ioop_evict_count++;
+}
 
 static void *
 copy_bytes(void *dst, const void *src, size_t size)
@@ -752,8 +781,17 @@ reset_buffers(void)
 	conditional_content_hook = NULL;
 	clock_hand = 6;
 	cluster_enabled = false;
+	cluster_shared_catalog = true;
 	ClusterConfShmem = NULL;
 	cluster_pcm_grd_max_entries = 0;
+	MyBackendId = 1;
+	fake_gcs_master_node = 0;
+	master_lookup_hook = NULL;
+	ioop_evict_count = 0;
+	allow_s_eviction_observation = false;
+	s_eviction_release_count = 0;
+	aux_remote_s_eviction_release_count = 0;
+	cluster_bufmgr_aux_remote_s_victim_exhausted = false;
 	cluster_interconnect_tier = CLUSTER_IC_TIER_1;
 	storage_route = 1;
 	ko_cleaner_allowed = false;
@@ -774,7 +812,7 @@ reset_buffers(void)
 	lock_acquisitions = 0;
 	for (i = 0; i < NBuffers; i++) {
 		GetBufferDescriptor(i)->buf_id = i;
-		owner_generation[i] = 1;
+		owner_generation[i] = 0;
 	}
 	return tag;
 }
@@ -784,6 +822,8 @@ install_current(BufferTag *tag, int id)
 {
 	BufferDesc *buf = GetBufferDescriptor(id);
 	buf->tag = *tag;
+	if (cluster_pcm_x_buffer_tag_tracked(tag, cluster_shared_catalog) && owner_generation[id] == 0)
+		owner_generation[id] = 1;
 	pg_atomic_write_u32(&buf->state, BM_TAG_VALID | BM_VALID);
 	UT_ASSERT_EQ(BufTableInsert(tag, BufTableHashCode(tag), id), -1);
 }
@@ -2345,6 +2385,8 @@ UT_TEST(test_committed_discard_removes_clean_cr_with_original_mapping_tail)
 	install_current(&tag, 0);
 	install_cr(&tag, 1);
 	install_cr(&tag, 2);
+	UT_ASSERT_EQ(owner_generation[1], 0);
+	owner_generation[2] = 1;
 	UT_ASSERT_EQ(cluster_bufmgr_discard_relation_v4(ko_locator, &budget, &cursor),
 				 CLUSTER_BUFFER_DRAIN_EMPTY);
 	UT_ASSERT_EQ(frees, 3);
@@ -2353,10 +2395,496 @@ UT_TEST(test_committed_discard_removes_clean_cr_with_original_mapping_tail)
 	UT_ASSERT_EQ(physical_writes + lock_depth, 0);
 }
 
+UT_TEST(test_committed_discard_allows_untracked_cold_slot_generation_zero)
+{
+	/* Untracked FSM buffers (clean, dirty, and non-PCM pcm_state) on cold slots
+	 * with generation=0 must discard cleanly without I/O. */
+	for (unsigned kind = 0; kind < 3; kind++) {
+		BufferTag tag = reset_buffers();
+		BufferDesc *buf = GetBufferDescriptor(2);
+		uint32 budget = 128, cursor = 0;
+		tag.forkNum = FSM_FORKNUM;
+		UT_ASSERT(!cluster_pcm_x_buffer_tag_tracked(&tag, cluster_shared_catalog));
+		ko_retired = true;
+		install_current(&tag, 2);
+		UT_ASSERT_EQ(owner_generation[2], 0);
+		if (kind == 1)
+			pg_atomic_fetch_or_u32(&buf->state, BM_DIRTY | BM_JUST_DIRTIED | BM_CHECKPOINT_NEEDED);
+		if (kind == 2)
+			buf->pcm_state = UINT8_MAX;
+		UT_ASSERT_EQ(cluster_bufmgr_discard_relation_v4(ko_locator, &budget, &cursor),
+					 CLUSTER_BUFFER_DRAIN_EMPTY);
+		UT_ASSERT_EQ(cursor, NBuffers);
+		UT_ASSERT_EQ(BufTableLookup(&tag, BufTableHashCode(&tag)), -1);
+		UT_ASSERT_EQ(frees, 1);
+		UT_ASSERT_EQ(bumps, 1);
+		UT_ASSERT_EQ(owner_generation[2], 1);
+		UT_ASSERT_EQ(buf->pcm_state, PCM_STATE_N);
+		UT_ASSERT_EQ(wal_resets, 1);
+		UT_ASSERT_EQ(physical_writes + lock_depth + remembered_pins, 0);
+	}
+
+	/* Untracked non-shared catalog buffers on cold slots with generation=0 also
+	 * bypass the PCM-derived predicates and discard cleanly. */
+	{
+		BufferTag tag = reset_buffers();
+		uint32 budget = 128, cursor = 0;
+		cluster_shared_catalog = false;
+		tag.relNumber = 1259;
+		tag.forkNum = MAIN_FORKNUM;
+		ko_locator = BufTagGetRelFileLocator(&tag);
+		UT_ASSERT(!cluster_pcm_x_buffer_tag_tracked(&tag, cluster_shared_catalog));
+		ko_retired = true;
+		install_current(&tag, 2);
+		UT_ASSERT_EQ(owner_generation[2], 0);
+		UT_ASSERT_EQ(cluster_bufmgr_discard_relation_v4(ko_locator, &budget, &cursor),
+					 CLUSTER_BUFFER_DRAIN_EMPTY);
+		UT_ASSERT_EQ(cursor, NBuffers);
+		UT_ASSERT_EQ(BufTableLookup(&tag, BufTableHashCode(&tag)), -1);
+		UT_ASSERT_EQ(frees, 1);
+		UT_ASSERT_EQ(bumps, 1);
+		UT_ASSERT_EQ(owner_generation[2], 1);
+		UT_ASSERT_EQ(physical_writes + lock_depth + remembered_pins, 0);
+	}
+
+	/* Untracked cold-slot buffers still enforce pin, I/O, buffer_type, mapping
+	 * identity, and eviction-commit tail guards without misreporting PCM masks. */
+	for (unsigned fault = 0; fault < 6; fault++) {
+		BufferTag tag = reset_buffers();
+		BufferDesc *buf = GetBufferDescriptor(2);
+		uint32 budget = 128, cursor = 0, state;
+		tag.forkNum = FSM_FORKNUM;
+		UT_ASSERT(!cluster_pcm_x_buffer_tag_tracked(&tag, cluster_shared_catalog));
+		ko_retired = true;
+		install_current(&tag, 2);
+		UT_ASSERT_EQ(owner_generation[2], 0);
+		switch (fault) {
+		case 0:
+			pg_atomic_fetch_add_u32(&buf->state, BUF_REFCOUNT_ONE);
+			break;
+		case 1:
+			pg_atomic_fetch_or_u32(&buf->state, BM_IO_IN_PROGRESS);
+			break;
+		case 2:
+			pg_atomic_fetch_or_u32(&buf->state, BM_IO_ERROR);
+			break;
+		case 3:
+			buf->buffer_type = UINT8_MAX;
+			break;
+		case 4:
+			BufTableDelete(&tag, BufTableHashCode(&tag));
+			break;
+		case 5:
+			owner_generation[2] = UINT64_MAX;
+			break;
+		}
+		memset(&discarded_detail, 0, sizeof(discarded_detail));
+		state = pg_atomic_read_u32(&buf->state);
+		UT_ASSERT_EQ(cluster_bufmgr_discard_relation_v4(ko_locator, &budget, &cursor),
+					 CLUSTER_BUFFER_DRAIN_WAIT);
+		UT_ASSERT(discarded_detail.valid);
+		UT_ASSERT_EQ(discarded_detail.source, CLUSTER_KO_DISCARD_BUFFER);
+		UT_ASSERT_EQ(discarded_detail.forknum, FSM_FORKNUM);
+		UT_ASSERT_EQ(discarded_detail.slot, 2);
+		if (fault == 0)
+			UT_ASSERT_EQ(discarded_detail.predicate_mask, 2);
+		else if (fault == 1 || fault == 2)
+			UT_ASSERT_EQ(discarded_detail.predicate_mask, 4);
+		else if (fault == 3)
+			UT_ASSERT_EQ(discarded_detail.predicate_mask, 128);
+		else if (fault == 4)
+			UT_ASSERT_EQ(discarded_detail.predicate_mask, 256);
+		else
+			UT_ASSERT_EQ(discarded_detail.predicate_mask, 512);
+		UT_ASSERT_EQ(cursor, 2);
+		UT_ASSERT_EQ(pg_atomic_read_u32(&buf->state), state);
+		UT_ASSERT_EQ(bumps + frees + physical_writes + lock_depth, 0);
+	}
+}
+
+UT_TEST(test_committed_discard_rejects_tracked_generation_zero_fail_closed)
+{
+	static const struct {
+		ForkNumber fork;
+		RelFileNumber rel;
+	} cases[] = {
+		{ MAIN_FORKNUM, 0 },  { VISIBILITYMAP_FORKNUM, 0 }, { INIT_FORKNUM, 0 },
+		{ SPACE_FORKNUM, 0 }, { MAIN_FORKNUM, 1259 },
+	};
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		BufferTag tag = reset_buffers();
+		BufferDesc *buf = GetBufferDescriptor(2);
+		uint32 budget = 128, cursor = 0, state;
+		tag.forkNum = cases[i].fork;
+		if (cases[i].rel != 0) {
+			tag.relNumber = cases[i].rel;
+			ko_locator = BufTagGetRelFileLocator(&tag);
+		}
+		UT_ASSERT(cluster_pcm_x_buffer_tag_tracked(&tag, cluster_shared_catalog));
+		ko_retired = true;
+		install_current(&tag, 2);
+		owner_generation[2] = 0;
+		memset(&discarded_detail, 0, sizeof(discarded_detail));
+		state = pg_atomic_read_u32(&buf->state);
+		UT_ASSERT_EQ(cluster_bufmgr_discard_relation_v4(ko_locator, &budget, &cursor),
+					 CLUSTER_BUFFER_DRAIN_WAIT);
+		UT_ASSERT(discarded_detail.valid);
+		UT_ASSERT_EQ(discarded_detail.source, CLUSTER_KO_DISCARD_BUFFER);
+		UT_ASSERT_EQ(discarded_detail.forknum, tag.forkNum);
+		UT_ASSERT_EQ(discarded_detail.slot, 2);
+		UT_ASSERT_EQ(discarded_detail.predicate_mask, 8);
+		UT_ASSERT_EQ(discarded_detail.revision, 0);
+		UT_ASSERT_EQ(cursor, 2);
+		UT_ASSERT_EQ(pg_atomic_read_u32(&buf->state), state);
+		UT_ASSERT_EQ(BufTableLookup(&tag, BufTableHashCode(&tag)), 2);
+		UT_ASSERT_EQ(bumps + frees + physical_writes + lock_depth, 0);
+	}
+}
+
+UT_TEST(test_committed_discard_allows_tracked_cr_cold_slot_gen0_and_rejects_non_cr)
+{
+	/* Tracked BUF_TYPE_CR published into a cold slot (generation=0) discards
+	 * cleanly via its CR invalidation tail, both standalone and alongside current. */
+	for (unsigned with_current = 0; with_current < 2; with_current++) {
+		BufferTag tag = reset_buffers();
+		uint32 budget = 128, cursor = 0;
+		int head;
+		uint64 generation;
+		UT_ASSERT(cluster_pcm_x_buffer_tag_tracked(&tag, cluster_shared_catalog));
+		ko_retired = true;
+		if (with_current)
+			install_current(&tag, 0);
+		install_cr(&tag, 2);
+		UT_ASSERT_EQ(owner_generation[2], 0);
+		UT_ASSERT_EQ(cluster_bufmgr_discard_relation_v4(ko_locator, &budget, &cursor),
+					 CLUSTER_BUFFER_DRAIN_EMPTY);
+		UT_ASSERT_EQ(cursor, NBuffers);
+		UT_ASSERT(!BufTableCRLookup(&tag, BufTableHashCode(&tag), &head, &generation));
+		UT_ASSERT_EQ(BufTableLookup(&tag, BufTableHashCode(&tag)), -1);
+		UT_ASSERT_EQ(frees, with_current ? 2 : 1);
+		UT_ASSERT_EQ(bumps, with_current ? 2 : 1);
+		UT_ASSERT_EQ(owner_generation[2], 1);
+		UT_ASSERT_EQ(physical_writes + lock_depth + remembered_pins, 0);
+	}
+
+	/* Tracked BUF_TYPE_CR at generation=0 still enforces pin, I/O, delivery,
+	 * pcm_state, and fence predicates unchanged. */
+	for (unsigned fault = 0; fault < 6; fault++) {
+		BufferTag tag = reset_buffers();
+		BufferDesc *buf = GetBufferDescriptor(2);
+		uint32 budget = 128, cursor = 0, state;
+		int head;
+		uint64 generation;
+		UT_ASSERT(cluster_pcm_x_buffer_tag_tracked(&tag, cluster_shared_catalog));
+		ko_retired = true;
+		install_cr(&tag, 2);
+		UT_ASSERT_EQ(owner_generation[2], 0);
+		switch (fault) {
+		case 0:
+			pg_atomic_fetch_add_u32(&buf->state, BUF_REFCOUNT_ONE);
+			break;
+		case 1:
+			pg_atomic_fetch_or_u32(&buf->state, BM_IO_IN_PROGRESS);
+			break;
+		case 2:
+			pg_atomic_fetch_or_u32(&buf->state, BM_IO_ERROR);
+			break;
+		case 3:
+			owner_delivery[2] = 7;
+			break;
+		case 4:
+			buf->pcm_state = UINT8_MAX;
+			break;
+		case 5:
+			drain_mapping_race = 3;
+			break;
+		}
+		memset(&discarded_detail, 0, sizeof(discarded_detail));
+		state = pg_atomic_read_u32(&buf->state);
+		UT_ASSERT_EQ(cluster_bufmgr_discard_relation_v4(ko_locator, &budget, &cursor),
+					 CLUSTER_BUFFER_DRAIN_WAIT);
+		UT_ASSERT(discarded_detail.valid);
+		UT_ASSERT_EQ(discarded_detail.source, CLUSTER_KO_DISCARD_BUFFER);
+		UT_ASSERT_EQ(discarded_detail.slot, 2);
+		if (fault == 0)
+			UT_ASSERT_EQ(discarded_detail.predicate_mask, 2);
+		else if (fault == 1 || fault == 2)
+			UT_ASSERT_EQ(discarded_detail.predicate_mask, 4);
+		else if (fault == 3)
+			UT_ASSERT_EQ(discarded_detail.predicate_mask, 16);
+		else if (fault == 4)
+			UT_ASSERT_EQ(discarded_detail.predicate_mask, 32);
+		else
+			UT_ASSERT_EQ(discarded_detail.predicate_mask, 64);
+		UT_ASSERT_EQ(cursor, 2);
+		UT_ASSERT_EQ(pg_atomic_read_u32(&buf->state), state);
+		UT_ASSERT(BufTableCRLookup(&tag, BufTableHashCode(&tag), &head, &generation));
+		UT_ASSERT_EQ(head, 2);
+		UT_ASSERT_EQ(bumps + frees + physical_writes + lock_depth, 0);
+	}
+
+	/* Tracked non-CR buffer types at generation=0 remain rejected fail-closed. */
+	{
+		static const uint8 non_cr_types[] = {
+			BUF_TYPE_CURRENT,
+			BUF_TYPE_PI,
+			BUF_TYPE_SCUR,
+			BUF_TYPE_XCUR,
+		};
+
+		for (size_t i = 0; i < sizeof(non_cr_types) / sizeof(non_cr_types[0]); i++) {
+			BufferTag tag = reset_buffers();
+			BufferDesc *buf = GetBufferDescriptor(2);
+			uint32 budget = 128, cursor = 0, state;
+			UT_ASSERT(cluster_pcm_x_buffer_tag_tracked(&tag, cluster_shared_catalog));
+			ko_retired = true;
+			install_current(&tag, 2);
+			buf->buffer_type = non_cr_types[i];
+			owner_generation[2] = 0;
+			memset(&discarded_detail, 0, sizeof(discarded_detail));
+			state = pg_atomic_read_u32(&buf->state);
+			UT_ASSERT_EQ(cluster_bufmgr_discard_relation_v4(ko_locator, &budget, &cursor),
+						 CLUSTER_BUFFER_DRAIN_WAIT);
+			UT_ASSERT(discarded_detail.valid);
+			UT_ASSERT_EQ(discarded_detail.predicate_mask, 8);
+			UT_ASSERT_EQ(discarded_detail.revision, 0);
+			UT_ASSERT_EQ(cursor, 2);
+			UT_ASSERT_EQ(pg_atomic_read_u32(&buf->state), state);
+			UT_ASSERT_EQ(BufTableLookup(&tag, BufTableHashCode(&tag)), 2);
+			UT_ASSERT_EQ(bumps + frees + physical_writes + lock_depth, 0);
+		}
+	}
+}
+
+static void
+enable_active_pcm_for_aux_victim_test(int self_node)
+{
+	memset(&pcm_conf, 0, sizeof(pcm_conf));
+	pcm_conf.node_count = 4;
+	ClusterConfShmem = &pcm_conf;
+	cluster_enabled = true;
+	cluster_node_id = self_node;
+	cluster_pcm_grd_max_entries = 64;
+	UT_ASSERT(cluster_pcm_is_active());
+}
+
+static void
+install_tracked_s(BufferTag *tag, int id)
+{
+	BufferDesc *buf = GetBufferDescriptor(id);
+
+	install_current(tag, id);
+	buf->pcm_state = (uint8)PCM_STATE_S;
+	buf->buffer_type = (uint8)BUF_TYPE_SCUR;
+}
+
+static int
+remote_or_unknown_master_hook(BufferTag tag)
+{
+	return (tag.blockNum & 1) ? -1 : 1;
+}
+
+UT_TEST(test_aux_victim_skips_remote_s_without_phantom_release_or_io_evict)
+{
+	BufferTag remote_s_tag = reset_buffers();
+	BufferTag local_n_tag = remote_s_tag;
+	Buffer victim;
+
+	local_n_tag.blockNum++;
+	enable_active_pcm_for_aux_victim_test(0);
+	allow_s_eviction_observation = true;
+	fake_gcs_master_node = 1;
+	MyBackendId = InvalidBackendId;
+	clock_hand = 0;
+	install_tracked_s(&remote_s_tag, 0);
+	install_current(&local_n_tag, 1);
+
+	victim = GetVictimBuffer(NULL, IOCONTEXT_NORMAL);
+	UT_ASSERT_EQ(victim, 2);
+	UT_ASSERT_EQ(reserve_calls, 2);
+	UT_ASSERT_EQ(aux_remote_s_eviction_release_count, 0);
+	UT_ASSERT_EQ(s_eviction_release_count, 0);
+	UT_ASSERT_EQ(ioop_evict_count, 1);
+	UT_ASSERT_EQ(BufTableLookup(&remote_s_tag, BufTableHashCode(&remote_s_tag)), 0);
+	UT_ASSERT_EQ(GetBufferDescriptor(0)->pcm_state, (uint8)PCM_STATE_S);
+	UT_ASSERT_EQ(BUF_STATE_GET_REFCOUNT(pg_atomic_read_u32(&GetBufferDescriptor(0)->state)), 0);
+	UT_ASSERT((pg_atomic_read_u32(&GetBufferDescriptor(0)->state) & BM_LOCKED) == 0);
+	UT_ASSERT_EQ(BufTableLookup(&local_n_tag, BufTableHashCode(&local_n_tag)), -1);
+	UT_ASSERT_EQ(lock_depth, 0);
+	if (BufferIsValid(victim))
+		UnpinBuffer(GetBufferDescriptor(victim - 1));
+	UT_ASSERT_EQ(remembered_pins, 0);
+}
+
+UT_TEST(test_aux_victim_bounds_full_remote_s_pool_without_livelock)
+{
+	int saved_nbuffers = NBuffers;
+	volatile bool caught = false;
+	volatile Buffer victim = InvalidBuffer;
+	BufferTag base;
+
+	NBuffers = 8;
+	base = reset_buffers();
+	enable_active_pcm_for_aux_victim_test(0);
+	allow_s_eviction_observation = true;
+	master_lookup_hook = remote_or_unknown_master_hook;
+	MyBackendId = InvalidBackendId;
+	clock_hand = 0;
+	for (int i = 0; i < NBuffers; i++) {
+		BufferTag tag = base;
+		tag.blockNum = base.blockNum + (BlockNumber)i;
+		install_tracked_s(&tag, i);
+	}
+
+	expect_error = true;
+	if (setjmp(error_jump) == 0)
+		victim = GetVictimBuffer(NULL, IOCONTEXT_NORMAL);
+	else
+		caught = true;
+	expect_error = false;
+
+	if (!caught && BufferIsValid(victim))
+		UnpinBuffer(GetBufferDescriptor(victim - 1));
+	UT_ASSERT(caught);
+	UT_ASSERT_EQ(last_errcode, ERRCODE_INSUFFICIENT_RESOURCES);
+	UT_ASSERT(cluster_bufmgr_aux_remote_s_victim_exhausted);
+	UT_ASSERT_EQ(reserve_calls, (unsigned)(NBuffers * (BM_MAX_USAGE_COUNT + 1)));
+	UT_ASSERT_EQ(ioop_evict_count, 0);
+	UT_ASSERT_EQ(aux_remote_s_eviction_release_count, 0);
+	UT_ASSERT_EQ(s_eviction_release_count, 0);
+	UT_ASSERT_EQ(remembered_pins, 0);
+	UT_ASSERT_EQ(lock_depth, 0);
+	for (int i = 0; i < NBuffers; i++) {
+		BufferTag tag = base;
+		uint32 state = pg_atomic_read_u32(&GetBufferDescriptor(i)->state);
+		tag.blockNum = base.blockNum + (BlockNumber)i;
+		UT_ASSERT_EQ(BufTableLookup(&tag, BufTableHashCode(&tag)), i);
+		UT_ASSERT_EQ(GetBufferDescriptor(i)->pcm_state, (uint8)PCM_STATE_S);
+		UT_ASSERT_EQ(BUF_STATE_GET_REFCOUNT(state), 0);
+		UT_ASSERT((state & BM_LOCKED) == 0);
+	}
+	NBuffers = saved_nbuffers;
+}
+
+UT_TEST(test_aux_victim_reaches_hot_evictable_buffer_past_first_clock_lap)
+{
+	int saved_nbuffers = NBuffers;
+	BufferTag base;
+	BufferTag hot_tag;
+	Buffer victim;
+
+	NBuffers = 8;
+	base = reset_buffers();
+	enable_active_pcm_for_aux_victim_test(0);
+	allow_s_eviction_observation = true;
+	fake_gcs_master_node = 1;
+	MyBackendId = InvalidBackendId;
+	clock_hand = 0;
+	for (int i = 0; i < NBuffers - 1; i++) {
+		BufferTag tag = base;
+		tag.blockNum = base.blockNum + (BlockNumber)i;
+		install_tracked_s(&tag, i);
+	}
+	hot_tag = base;
+	hot_tag.blockNum = base.blockNum + (BlockNumber)(NBuffers - 1);
+	install_current(&hot_tag, NBuffers - 1);
+	pg_atomic_fetch_add_u32(&GetBufferDescriptor(NBuffers - 1)->state,
+							(uint32)BM_MAX_USAGE_COUNT * BUF_USAGECOUNT_ONE);
+
+	victim = GetVictimBuffer(NULL, IOCONTEXT_NORMAL);
+	UT_ASSERT_EQ(victim, NBuffers);
+	UT_ASSERT(!cluster_bufmgr_aux_remote_s_victim_exhausted);
+	UT_ASSERT_EQ(reserve_calls, (unsigned)((NBuffers - 1) * (BM_MAX_USAGE_COUNT + 1) + 1));
+	UT_ASSERT_EQ(ioop_evict_count, 1);
+	UT_ASSERT_EQ(aux_remote_s_eviction_release_count, 0);
+	UT_ASSERT_EQ(s_eviction_release_count, 0);
+	UT_ASSERT_EQ(BufTableLookup(&hot_tag, BufTableHashCode(&hot_tag)), -1);
+	for (int i = 0; i < NBuffers - 1; i++) {
+		BufferTag tag = base;
+		tag.blockNum = base.blockNum + (BlockNumber)i;
+		UT_ASSERT_EQ(BufTableLookup(&tag, BufTableHashCode(&tag)), i);
+		UT_ASSERT_EQ(GetBufferDescriptor(i)->pcm_state, (uint8)PCM_STATE_S);
+	}
+	UT_ASSERT_EQ(lock_depth, 0);
+	if (BufferIsValid(victim))
+		UnpinBuffer(GetBufferDescriptor(victim - 1));
+	UT_ASSERT_EQ(remembered_pins, 0);
+	NBuffers = saved_nbuffers;
+}
+
+UT_TEST(test_aux_victim_defensive_recheck_refuses_inflight_remote_s_in_invalidate)
+{
+	for (int mode = 0; mode < 2; mode++) {
+		BufferTag tag = reset_buffers();
+
+		enable_active_pcm_for_aux_victim_test(0);
+		allow_s_eviction_observation = true;
+		fake_gcs_master_node = mode == 0 ? 1 : -1;
+		MyBackendId = InvalidBackendId;
+		install_tracked_s(&tag, 0);
+
+		UT_ASSERT(!evict(0, 1));
+		UT_ASSERT_EQ(aux_remote_s_eviction_release_count, 0);
+		UT_ASSERT_EQ(s_eviction_release_count, 0);
+		UT_ASSERT_EQ(bumps, 0);
+		UT_ASSERT_EQ(BufTableLookup(&tag, BufTableHashCode(&tag)), 0);
+		UT_ASSERT_EQ(GetBufferDescriptor(0)->pcm_state, (uint8)PCM_STATE_S);
+		UT_ASSERT_EQ(lock_depth, 0);
+		UT_ASSERT((pg_atomic_read_u32(&GetBufferDescriptor(0)->state) & BM_LOCKED) == 0);
+		UT_ASSERT_EQ(BUF_STATE_GET_REFCOUNT(pg_atomic_read_u32(&GetBufferDescriptor(0)->state)), 1);
+	}
+}
+
+UT_TEST(test_ordinary_backend_local_master_and_untracked_s_remain_evictable)
+{
+	for (int mode = 0; mode < 4; mode++) {
+		BufferTag tag = reset_buffers();
+		Buffer victim;
+		unsigned expected_releases = mode < 2 ? 1 : 0;
+
+		allow_s_eviction_observation = true;
+		clock_hand = 0;
+		if (mode < 3)
+			enable_active_pcm_for_aux_victim_test(0);
+		else {
+			cluster_enabled = false;
+			cluster_node_id = 0;
+		}
+		if (mode == 0) {
+			fake_gcs_master_node = 1;
+			MyBackendId = 2;
+		} else if (mode == 1) {
+			fake_gcs_master_node = 0;
+			MyBackendId = InvalidBackendId;
+		} else if (mode == 2) {
+			fake_gcs_master_node = 1;
+			MyBackendId = InvalidBackendId;
+			tag.forkNum = FSM_FORKNUM;
+		} else {
+			fake_gcs_master_node = 1;
+			MyBackendId = InvalidBackendId;
+		}
+		install_tracked_s(&tag, 0);
+
+		victim = GetVictimBuffer(NULL, IOCONTEXT_NORMAL);
+		UT_ASSERT_EQ(victim, 1);
+		UT_ASSERT_EQ(reserve_calls, 1);
+		UT_ASSERT_EQ(s_eviction_release_count, expected_releases);
+		UT_ASSERT_EQ(aux_remote_s_eviction_release_count, 0);
+		UT_ASSERT_EQ(ioop_evict_count, 1);
+		UT_ASSERT_EQ(BufTableLookup(&tag, BufTableHashCode(&tag)), -1);
+		UT_ASSERT_EQ(lock_depth, 0);
+		if (BufferIsValid(victim))
+			UnpinBuffer(GetBufferDescriptor(victim - 1));
+		UT_ASSERT_EQ(remembered_pins, 0);
+	}
+}
+
 int
 main(void)
 {
-	UT_PLAN(61);
+	UT_PLAN(69);
 	UT_RUN(test_origin_discard_scope_removes_dead_bytes_without_directory_retirement);
 	printf("# private pin entry: %zu bytes; current admission: %zu bytes\n",
 		   sizeof(PrivateRefCountEntry), sizeof(ClusterKoCurrentAdmissionV3));
@@ -2420,6 +2948,14 @@ main(void)
 	UT_RUN(test_committed_discard_keeps_pins_io_and_ownership_reservations);
 	UT_RUN(test_committed_discard_budget_and_mapping_race_keep_original_owner);
 	UT_RUN(test_committed_discard_removes_clean_cr_with_original_mapping_tail);
+	UT_RUN(test_committed_discard_allows_untracked_cold_slot_generation_zero);
+	UT_RUN(test_committed_discard_rejects_tracked_generation_zero_fail_closed);
+	UT_RUN(test_committed_discard_allows_tracked_cr_cold_slot_gen0_and_rejects_non_cr);
+	UT_RUN(test_aux_victim_skips_remote_s_without_phantom_release_or_io_evict);
+	UT_RUN(test_aux_victim_bounds_full_remote_s_pool_without_livelock);
+	UT_RUN(test_aux_victim_reaches_hot_evictable_buffer_past_first_clock_lap);
+	UT_RUN(test_aux_victim_defensive_recheck_refuses_inflight_remote_s_in_invalidate);
+	UT_RUN(test_ordinary_backend_local_master_and_untracked_s_remain_evictable);
 	UT_DONE();
 	return ut_failed_count ? 1 : 0;
 }

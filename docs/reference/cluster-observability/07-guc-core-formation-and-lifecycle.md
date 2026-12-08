@@ -477,7 +477,7 @@ SELECT name, setting, unit, context, source, pending_restart FROM pg_settings WH
 | 单位 | 毫秒 |
 | 内置短说明（与 `pg_settings.short_desc` 对应） | CSSD heartbeat broadcast period in milliseconds. |
 
-工作原理与调节影响：定义 `cssd` / 心跳 / `interval` / `ms` 的运行周期。调小反应更快但增加 CPU、网络或 I/O 频率；调大降低开销但延长发现/处理延迟。
+工作原理与调节影响：定义 `cssd` / 心跳 / `interval` / `ms` 的运行周期。调小反应更快但增加 CPU、网络或 I/O 频率；调大降低开销但延长发现/处理延迟。该参数同时决定多节点启动期跨节点共享存储验证的握手超时：`max(30000 ms, 3 × cluster.cssd_heartbeat_interval_ms)`。
 
 依赖与保护：无额外配置钩子；组合约束仍可能在启动或运行入口检查。
 

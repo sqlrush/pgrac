@@ -1,22 +1,3 @@
-/*-------------------------------------------------------------------------
- *
- * test_space_historical_wal.h
- *	  Construct historical space reservation WAL for replay tests.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_space_historical_wal.h
- *
- * NOTES
- *	  Historical records retain their original reservation tokens.
- *
- *-------------------------------------------------------------------------
- */
 #ifndef TEST_SPACE_HISTORICAL_WAL_H
 #define TEST_SPACE_HISTORICAL_WAL_H
 

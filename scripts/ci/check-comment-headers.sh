@@ -24,7 +24,9 @@
 #    3. Modified PG-original files (anywhere under src/ but NOT
 #       under cluster_*/cluster/ directories) should contain a "PGRAC"
 #       marker if the diff is non-trivial.  Stage 0.6: warn-only.
-#       Stage 0.7+: tighten to error.
+#       Stage 0.7+: tighten to error.  Top-level
+#       src/test/regress/expected/*.out files are exempt because
+#       pg_regress compares expected output byte-for-byte.
 #
 #    Exits non-zero on hard failures (check #1, #2).
 #
@@ -110,6 +112,10 @@ for f in $modified_files; do
             ;;
         # Modified files inside PG source tree
         src/*)
+            # Skip top-level pg_regress literal expected output files (cannot embed comments)
+            if [[ "$f" == src/test/regress/expected/*.out && "${f#src/test/regress/expected/}" != */* ]]; then
+                continue
+            fi
             if ! grep -q 'PGRAC' "$f" 2>/dev/null; then
                 echo "::error file=$f::Modified PG file lacks any 'PGRAC' marker (CLAUDE.md rule 11). Add a PGRAC MODIFICATIONS section in the file header or a /* PGRAC: ... */ inline tag at each change site."
                 errors=$((errors + 1))

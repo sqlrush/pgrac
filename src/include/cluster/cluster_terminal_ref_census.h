@@ -43,8 +43,8 @@
 #define CLUSTER_CTRC_REPLY_ACK_OFFSET 64
 #define CLUSTER_CTRC_REPLY_TAIL_OFFSET 480
 #define CLUSTER_CTRC_PUBLICATION_ENCODING_BYTES 143
-#define CLUSTER_CTRC_TARGET_ENCODING_MAX_BYTES 239
-#define CLUSTER_CTRC_ROW_ENCODING_MAX_BYTES 623
+#define CLUSTER_CTRC_TARGET_ENCODING_MAX_BYTES 259
+#define CLUSTER_CTRC_ROW_ENCODING_MAX_BYTES 643
 #define CLUSTER_CTRC_WIRE_MAGIC UINT32_C(0x50474354)
 #define CLUSTER_CTRC_WIRE_VERSION UINT16_C(2)
 #define CLUSTER_CTRC_SELECTOR_VERSION UINT8_C(1)
@@ -111,6 +111,8 @@ typedef enum ClusterCtrcStatId {
 	CTRC_STAT_OBSERVATION_AGE_MS,
 	CTRC_STAT_RECEIPT_PREPARE_REFUSED,
 	CTRC_STAT_RECEIPT_NAMESPACE_REFUSED,
+	CTRC_STAT_RECEIPT_DROP_RETIRED,
+	CTRC_STAT_RECEIPT_DROP_PROBE_INVALID,
 	CTRC_STAT_COUNT
 } ClusterCtrcStatId;
 
@@ -299,6 +301,10 @@ typedef struct ClusterCtrcTargetV1 {
 	uint64 descriptor_hash;
 	uint8 successor_topology_sha256[32];
 	uint64 intended_descriptor_hash;
+	/* Shared-profile SPACE 128-bit relation incarnation (non-zero for shared
+	 * permanent relations; all-zero for non-shared or unversioned fixtures).
+	 * Shared-memory only; never sent on wire or persisted on disk. */
+	uint8 space_incarnation[16];
 } ClusterCtrcTargetV1;
 
 typedef enum ClusterCtrcPageVersionOrder {
@@ -811,7 +817,7 @@ extern bool cluster_ctrc_capacity_compute(Size n_buffers, int max_backends, int 
 										  ClusterCtrcCapacity *capacity);
 extern bool cluster_ctrc_participant_index_compute(uint64 origin_index, uint64 origin_entries,
 												   uint64 participant_entries,
-												   uint16 participant_node_id, uint64 *index_out);
+												   uint16 origin_node_id, uint64 *index_out);
 extern ClusterCtrcCapacityDisposition cluster_ctrc_runtime_full_disposition(void);
 extern Size cluster_ctrc_shmem_size(void);
 extern void cluster_ctrc_shmem_init(void);
@@ -1048,6 +1054,19 @@ extern ClusterCtrcDischargeResult cluster_ctrc_receipt_discharge_current_mx(
 extern ClusterCtrcDischargeResult cluster_ctrc_receipt_discharge_current_mx_shared(
 	const ClusterCtrcReceiptHandle *handle, const ClusterCtrcTargetV1 *expected_target,
 	ClusterCtrcCleanResult clean_result, const ClusterCtrcDurability *durability);
+/* Pure protocol discharge for an APPLIED ITL or Current-MX receipt whose
+ * exact (locator, space_incarnation) has entered KO_DROP_IDENTITY_RETIRED
+ * and proven SPACE TOMBSTONED / unlinked-empty on disk. Requires participant
+ * state == CTRC_PARTICIPANT_CLOSED_DRAINING (never OPEN) and non-zero
+ * incarnation match. */
+extern ClusterCtrcDischargeResult cluster_ctrc_receipt_discharge_dropped(
+	ClusterCtrcParticipantEntry *participant, ClusterCtrcReceipt *receipt,
+	RelFileLocator dropped_locator, const uint8 dropped_incarnation[16], bool ko_drop_retired,
+	bool space_tombstoned, const ClusterCtrcDurability *durability);
+extern ClusterCtrcDischargeResult cluster_ctrc_receipt_discharge_dropped_shared(
+	const ClusterCtrcReceiptHandle *handle, RelFileLocator dropped_locator,
+	const uint8 dropped_incarnation[16], bool ko_drop_retired, bool space_tombstoned,
+	const ClusterCtrcDurability *durability, const char *disk_state_tag);
 extern ClusterCtrcItlCleanoutApplyResult
 cluster_ctrc_itl_cleanout_slot(const ClusterCtrcTxnKeyV1 *key, const ClusterCtrcTargetV1 *target,
 							   ClusterCtrcTerminalStatus terminal_status, SCN commit_scn,

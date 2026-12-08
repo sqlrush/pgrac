@@ -10,13 +10,8 @@
  * src/include/access/htup.h
  *
  *-------------------------------------------------------------------------
- */
-
-/*
- * PGRAC MODIFICATIONS
- * Modified by: SqlRush <sqlrush@gmail.com>
- *
- * Declare the tuple command ID availability check.
+ 
+ * PGRAC: cluster modifications
  */
 #ifndef HTUP_H
 #define HTUP_H

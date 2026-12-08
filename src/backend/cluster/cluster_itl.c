@@ -31,6 +31,7 @@
 
 #include "access/heapam_xlog.h"	 /* xl_heap_itl_delta / _v2 / _block (spec-3.4b D6) */
 #include "access/htup_details.h" /* HeapTupleHeaderData for t_itl_slot_idx */
+#include "access/transam.h"		 /* TransactionIdDidCommit */
 #include "access/xact.h"		 /* GetCurrentTransactionNestLevel (spec-3.4a N9) */
 #include "storage/bufmgr.h"		 /* BufferGetPage, MarkBufferDirty (spec-3.4a D2) */
 #include "storage/bufpage.h"
@@ -1078,6 +1079,15 @@ cluster_itl_stamp_active_internal(Buffer buf, uint8 slot_idx, TransactionId xid,
 	if (ITL_FLAG_IS_LOCK_ONLY_COMPLETED(slot->flags))
 		(void)cluster_itl_clear_terminal_lock_refs(page, slot);
 	/*
+	 * Clean out tuples anchored on a committed data slot before recycling it.
+	 * Deterministic page-local scan (slot-bound only) matches redo parity in
+	 * cluster_itl_redo_apply_block_local_delta.
+	 */
+	if (slot->flags == ITL_FLAG_COMMITTED && SCN_VALID(slot->commit_scn)
+		&& (slot->lock_count & ITL_SLOT_META_TUPLES_CLEANED) == 0
+		&& !TransactionIdEquals(slot->xid, xid))
+		(void)cluster_itl_cleanout_committed_slot_tuples(page, slot_idx, slot, false);
+	/*
 	 * spec-3.10 §v0.5: fold the evicted (recycled) data slot's write_scn into
 	 * the per-page recycle watermark BEFORE overwriting the slot, so own-
 	 * instance CR fails closed (53R9F) when a post-snapshot writer's undo
@@ -1093,6 +1103,7 @@ cluster_itl_stamp_active_internal(Buffer buf, uint8 slot_idx, TransactionId xid,
 		slot->wrap++;
 	slot->xid = xid;
 	slot->flags = ITL_FLAG_ACTIVE;
+	slot->lock_count &= (uint16)~ITL_SLOT_META_TUPLES_CLEANED;
 	slot->commit_scn = InvalidScn;
 	slot->write_scn = write_scn;
 	/* spec-3.4b D5: real UBA from xact-local binding (F11). */
@@ -1137,21 +1148,58 @@ cluster_itl_stamp_active(Buffer buf, uint8 slot_idx, TransactionId xid, SCN writ
 	cluster_itl_stamp_active_internal(buf, slot_idx, xid, write_scn, undo_segment_head, false);
 }
 
+/*
+ * Contract: ITL_FLAG_COMMITTED may only be stamped after the transaction's
+ * commit WAL has been flushed and CLOG commit status published.  Pre-commit
+ * callers must use ITL_FLAG_NEEDS_CLEANOUT instead.
+ *
+ * Runtime guard (enforced in both release and assertion builds): reject
+ * invalid arguments, active critical sections, non-ACTIVE slots, foreign-origin
+ * slots, and any pre-commit or uncommitted xid so A2 cleanout never inherits an
+ * unpersisted commit_scn.
+ */
 void
 cluster_itl_stamp_committed(Buffer buf, uint8 slot_idx, SCN commit_scn)
 {
 	Page page;
 	ClusterItlSlotData *slot;
 
-	Assert(BufferIsValid(buf));
-	Assert(slot_idx < CLUSTER_ITL_INITRANS_DEFAULT);
-	Assert(SCN_VALID(commit_scn)); /* L181 — COMMITTED must carry valid SCN */
+	if (!BufferIsValid(buf) || slot_idx >= CLUSTER_ITL_INITRANS_DEFAULT || !SCN_VALID(commit_scn))
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("cluster_itl_stamp_committed: invalid buffer, slot %u, or commit_scn",
+						slot_idx)));
+
+	if (CritSectionCount > 0)
+		ereport(PANIC,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("cluster_itl_stamp_committed: refusing call inside critical section")));
 
 	page = BufferGetPage(buf);
-	Assert(PageHasItl(page));
+	if (!PageHasItl(page))
+		ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
+						errmsg("cluster_itl_stamp_committed: target page has no ITL header")));
 
 	slot = &ClusterPageGetItlSlots(page)[slot_idx];
-	Assert(slot->flags == ITL_FLAG_ACTIVE);
+	if (slot->flags != ITL_FLAG_ACTIVE || !TransactionIdIsNormal(slot->xid))
+		ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
+						errmsg("cluster_itl_stamp_committed: slot %u is not an active normal xid "
+							   "(flags=%u xid=%u)",
+							   slot_idx, slot->flags, slot->xid)));
+
+	if (!UBA_is_invalid(slot->undo_segment_head)
+		&& uba_origin_node_id(slot->undo_segment_head) != (NodeId)cluster_node_id)
+		ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
+						errmsg("cluster_itl_stamp_committed: refusing foreign-origin slot %u "
+							   "(origin=%u local=%d)",
+							   slot_idx, (unsigned)uba_origin_node_id(slot->undo_segment_head),
+							   cluster_node_id)));
+
+	if (!TransactionIdDidCommit(slot->xid))
+		ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
+						errmsg("cluster_itl_stamp_committed: refusing pre-commit or uncommitted "
+							   "xid %u on slot %u",
+							   slot->xid, slot_idx)));
 
 	slot->flags = ITL_FLAG_COMMITTED;
 	slot->commit_scn = commit_scn;
@@ -1180,6 +1228,10 @@ cluster_itl_stamp_lock_active_with_history(Buffer buf, uint8 slot_idx, Transacti
 	slot = &ClusterPageGetItlSlots(page)[slot_idx];
 	if (ITL_FLAG_IS_LOCK_ONLY_COMPLETED(slot->flags))
 		(void)cluster_itl_clear_terminal_lock_refs(page, slot);
+	if (slot->flags == ITL_FLAG_COMMITTED && SCN_VALID(slot->commit_scn)
+		&& (slot->lock_count & ITL_SLOT_META_TUPLES_CLEANED) == 0
+		&& !TransactionIdEquals(slot->xid, xid))
+		(void)cluster_itl_cleanout_committed_slot_tuples(page, slot_idx, slot, false);
 	if (slot->flags != ITL_FLAG_FREE
 		&& !(slot->flags == ITL_FLAG_LOCK_ONLY_ACTIVE && slot->xid == xid))
 		slot->wrap++;
@@ -1357,6 +1409,11 @@ cluster_itl_redo_apply_block_local_delta(Page page, HeapTupleHeader htup,
 		if (ITL_FLAG_IS_LOCK_ONLY(slot->flags) && slot->flags != ITL_FLAG_LOCK_ONLY_XMAX_IS_MULTI
 			&& (slot->xid != d_xid || ITL_FLAG_IS_LOCK_ONLY_COMPLETED(flags_after)))
 			(void)cluster_itl_clear_terminal_lock_refs(page, slot);
+		if (slot->flags == ITL_FLAG_COMMITTED && SCN_VALID(slot->commit_scn)
+			&& (slot->lock_count & ITL_SLOT_META_TUPLES_CLEANED) == 0
+			&& (flags_after == ITL_FLAG_ACTIVE || flags_after == ITL_FLAG_LOCK_ONLY_ACTIVE)
+			&& !TransactionIdEquals(slot->xid, d_xid))
+			(void)cluster_itl_cleanout_committed_slot_tuples(page, (uint8)slot_idx, slot, false);
 		/*
 		 * spec-3.10 §v0.5: redo parity for itl_recycle_watermark_scn.
 		 * Recompute the recycle contribution from the PRE-overwrite slot
@@ -1380,6 +1437,8 @@ cluster_itl_redo_apply_block_local_delta(Page page, HeapTupleHeader htup,
 				slot->first_change_lsn = InvalidXLogRecPtr;
 			}
 		}
+		if (flags_after == ITL_FLAG_ACTIVE || flags_after == ITL_FLAG_LOCK_ONLY_ACTIVE)
+			slot->lock_count &= (uint16)~ITL_SLOT_META_TUPLES_CLEANED;
 		slot->xid = d_xid;
 		slot->flags = (ClusterItlFlags)flags_after;
 		slot->write_scn = d_write_scn;

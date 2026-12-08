@@ -1,25 +1,6 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_native_x_request.c
- *	  Test native exclusive page requests.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_native_x_request.c
- *
- * NOTES
- *	  One full X intent, passive evidence wait and original pre-executor
- *	  cancel. Native, PCM, codec and LMS owners are real; peers and OS
- *	  events are leaves. No X installation or writer activation is
- *	  supplied by this fixture.
- *
- *-------------------------------------------------------------------------
- */
+/* One full X intent, passive evidence wait and original pre-executor cancel.
+ * Native, PCM, codec and LMS owners are real; peers and OS events are leaves.
+ * No X installation or writer activation is supplied by this fixture. */
 #include "test_cluster_native_x_request_fixture.inc"
 
 static unsigned x_native_profile;

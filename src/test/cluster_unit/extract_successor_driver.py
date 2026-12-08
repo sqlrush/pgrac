@@ -31,5 +31,6 @@ for name in ("gcs_block_pcm_x_saturating_add_us", "gcs_block_wait_native_predece
              "gcs_block_resource_x_pre_mutation_domain", "gcs_block_resource_x_target_failure_domain",
              "gcs_block_resource_x_defer_unjoined_pass", "gcs_block_resource_x_peer_capability_conflict",
              "gcs_block_resource_x_peer_mismatch_exact",
+             "gcs_block_resource_x_target_install_follow_stale_reobserve_ok",
              "gcs_block_resource_x_target_acquire_internal_trace_impl"):
     print(function(gcs, name))

@@ -1,22 +1,4 @@
-#-------------------------------------------------------------------------
-#
-# test_bgwriter_stats_stop.pl
-#	  Build and run the background writer shutdown cases.
-#
-# Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
-# Portions Copyright (c) 1994, Regents of the University of California
-# Portions Copyright (c) 2026, pgrac contributors
-#
-# Author: SqlRush <sqlrush@gmail.com>
-#
-# IDENTIFICATION
-#	  src/test/cluster_unit/test_bgwriter_stats_stop.pl
-#
-# NOTES
-#	  Run the native bgwriter pass and the checkpointer's final cut with
-#	  cassert.
-#
-#-------------------------------------------------------------------------
+# Run the native bgwriter pass and the checkpointer's final cut with cassert.
 use strict;
 use warnings;
 use File::Temp qw(tempdir);

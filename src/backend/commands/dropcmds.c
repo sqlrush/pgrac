@@ -11,14 +11,8 @@
  *	  src/backend/commands/dropcmds.c
  *
  *-------------------------------------------------------------------------
- */
-
-/*
- * PGRAC MODIFICATIONS
- * Modified by: SqlRush <sqlrush@gmail.com>
- *
- * Check storage before a DROP and propagate top-level command context
- * to deletion.
+ 
+ * PGRAC: cluster modifications
  */
 #include "postgres.h"
 

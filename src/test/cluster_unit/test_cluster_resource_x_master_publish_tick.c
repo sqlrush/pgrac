@@ -1,25 +1,6 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_resource_x_master_publish_tick.c
- *	  Test master publication during requester resumption.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_resource_x_master_publish_tick.c
- *
- * NOTES
- *	  Actual GCS admission/resume/publication and original PCM/codec
- *	  owners. Peer/session observations and physical worker admission are
- *	  environmental leaves. Publication does not qualify requester native
- *	  completion.
- *
- *-------------------------------------------------------------------------
- */
+/* Actual GCS admission/resume/publication and original PCM/codec owners.
+ * Peer/session observations and physical worker admission are environmental
+ * leaves. Publication does not qualify requester native completion. */
 #include "test_cluster_resource_x_master_ack_fixture.inc"
 
 static ResourceXApplyResult

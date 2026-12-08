@@ -1313,7 +1313,7 @@ holder_has_slot_hole(const ClusterPageWalBindingV1 *image, const char *canonical
 		return false;
 	heap = (h->pd_flags & PD_HAS_ITL) != 0;
 	if (heap) {
-		if (h->pd_special != BLCKSZ - MAXALIGN(CLUSTER_ITL_SPECIAL_SIZE))
+		if (h->pd_special > BLCKSZ || !ClusterPageItlSpecialSizeValid(BLCKSZ - h->pd_special))
 			return false;
 	} else if (image->rmid == RM_HEAP_ID || image->rmid == RM_HEAP2_ID
 			   || (fpi_hole && h->pd_special == BLCKSZ)) {

@@ -101,15 +101,31 @@ extern void cluster_cf_phase2_respond_tick(void);
 extern bool cluster_cf_phase2_rendezvous(const char *shared_dir, int self_id, int peer_id,
 										 uint64 nonce, int timeout_ms);
 
+/* Minimum Phase-2 cross-node storage rename rendezvous timeout (ms).
+ * Preserves the default 30-second staggered-start tolerance when
+ * cluster.cssd_heartbeat_interval_ms is at or below 10000 ms. */
+#define CLUSTER_CF_PHASE2_TIMEOUT_MIN_MS 30000
+/* Heartbeat multiplier so a late starter spans >= 3 CSSD respond ticks. */
+#define CLUSTER_CF_PHASE2_HEARTBEAT_MULTIPLIER 3
+
 /*
- * cluster_cf_phase2_verify_or_fail -- backend entry called from StartupXLOG
- * before the bootstrap role gate, when this is a multi-node cluster whose
- * storage contract is not yet CROSSNODE_VERIFIED.  Waits (bounded) for a peer
- * to become alive (CSSD), runs the rendezvous against it, and on success
- * persists CROSSNODE_VERIFIED for this node (bound to the storage uuid).  A
- * no-op when the authority is off, the cluster is single-node, or the contract
- * is already verified.  Never throws: on failure it simply leaves the contract
- * unverified so the role gate fails closed.
+ * cluster_cf_phase2_rendezvous_timeout_ms -- compute the bounded timeout (ms)
+ * for Phase-2 cross-node storage rename verification from the effective CSSD
+ * heartbeat interval.  Pure function; decoupled from
+ * cluster.cf_enqueue_timeout_ms.
+ */
+extern int cluster_cf_phase2_rendezvous_timeout_ms(int cssd_heartbeat_interval_ms);
+
+/*
+ * cluster_cf_phase2_verify_or_fail -- backend entry called before the
+ * bootstrap role gate or shared-config mount wait when this is a multi-node
+ * cluster.  Runs a fresh nonce+ack rendezvous bounded by
+ * cluster_cf_phase2_rendezvous_timeout_ms(cluster_cssd_heartbeat_interval_ms)
+ * and on success persists CROSSNODE_VERIFIED for this node (bound to the
+ * storage uuid).  A no-op when the authority is off or the cluster is
+ * single-node.  Never throws: on timeout or early-exit failure it logs a
+ * WARNING and leaves the contract unverified so downstream startup gates fail
+ * closed with an explicit error.
  */
 extern void cluster_cf_phase2_verify_or_fail(const char *pgdata);
 

@@ -1,24 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_pi_cell_requester.c
- *	  Test past-image acquisition by the requester.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_pi_cell_requester.c
- *
- * NOTES
- *	  Use the ordinary buffer manager entry for every resident cut. S with
- *	  a holder image and S with a disk grant use distinct authenticated
- *	  inputs.
- *
- *-------------------------------------------------------------------------
- */
+/* Use the ordinary buffer manager entry for every resident cut. S with a
+ * holder image and S with a disk grant use distinct authenticated inputs. */
 #include "postgres.h"
 #include "catalog/storage_xlog.h"
 

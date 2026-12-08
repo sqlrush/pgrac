@@ -17,9 +17,10 @@
  *	  incompatible with future spec-3.4 real TT slot allocation —
  *	  cluster_tt_status_flush_all() must run before spec-3.4 swap-over.
  *
- *	  spec-3.1 v0.4 N7:  caller (D6 xact hook) MUST exercise the install
- *	  → lookup self-consumer path in every build to keep D5/D6 wired
- *	  (not dead helper; L173 defense).  Assert builds add a fast-fail check.
+ *	  spec-3.1 v0.4 N7:  in assert builds (USE_ASSERT_CHECKING), the
+ *	  D5/D6 install path also executes the install -> lookup self-consumer
+ *	  check and bumps self_consumer_hit_count; non-assert builds skip the
+ *	  relookup and expose SQL NULL for self_consumer_hit_count.
  *
  * Copyright (c) 1996-2024, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California

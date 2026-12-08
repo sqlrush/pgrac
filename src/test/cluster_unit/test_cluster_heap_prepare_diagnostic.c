@@ -11,6 +11,7 @@
  */
 #include "postgres.h"
 #include "access/heapam.h"
+#include "cluster/cluster_space_identity.h"
 #include "cluster/cluster_undo_record_api.h"
 #include "cluster/cluster_xnode_profile.h"
 #include "../../backend/access/heap/heapam_r4_private.h"
@@ -111,9 +112,9 @@ cluster_undo_record_prepared_recheck(const ClusterUndoRecordPrepareReceipt *rece
 }
 
 static bool
-cluster_heap_ctrc_pending_itl_target(Relation relation, Buffer buffer,
-									 const ClusterHeapDmlAuthorityGuard *guard, uint8 record_type,
-									 ClusterCtrcTargetV1 *target)
+cluster_heap_ctrc_pending_itl_target(
+	Relation relation, Buffer buffer, const ClusterHeapDmlAuthorityGuard *guard, uint8 record_type,
+	const ClusterSpaceIdentity *space_identity pg_attribute_unused(), ClusterCtrcTargetV1 *target)
 {
 	return fault != 5;
 }
@@ -172,7 +173,7 @@ check_prepare(int cause, bool applied, int expected, const char *reason)
 	observed = "old cause must not leak";
 	result = cluster_heap_itl_prepare_prepared_undo(
 		NULL, 1, NULL, 700, request_lock_only, &receipt, 64, &invalidated, &observed,
-		capacity_requested ? &capacity_deadline : NULL, &content_unlocked, NULL);
+		capacity_requested ? &capacity_deadline : NULL, &content_unlocked, NULL, NULL);
 #elif defined(PREPARE_HAS_DIAGNOSTIC)
 	observed = "old cause must not leak";
 	result = cluster_heap_itl_prepare_prepared_undo(NULL, 1, NULL, 700, true, &receipt, 64,
@@ -258,7 +259,7 @@ UT_TEST(capacity_wait_preserves_receipt_and_original_budgets)
 		content_unlocked = false;
 		UT_ASSERT_EQ(cluster_heap_itl_prepare_prepared_undo(
 						 NULL, 1, NULL, 700, true, &receipt, 64, &invalidated, &reason,
-						 &capacity_deadline, &content_unlocked, NULL),
+						 &capacity_deadline, &content_unlocked, NULL, NULL),
 					 CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED);
 		UT_ASSERT(!invalidated);
 		UT_ASSERT(content_unlocked);
@@ -284,7 +285,7 @@ UT_TEST(capacity_wake_does_not_bypass_fresh_target_recheck)
 		wait_result = CLUSTER_TXW_RESOLVED;
 		UT_ASSERT_EQ(cluster_heap_itl_prepare_prepared_undo(
 						 NULL, 1, NULL, 700, true, &receipt, 64, &invalidated, &reason,
-						 &capacity_deadline, &content_unlocked, NULL),
+						 &capacity_deadline, &content_unlocked, NULL, NULL),
 					 CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED);
 		UT_ASSERT(!invalidated);
 		/* Simulate the caller's fresh page bracket. Actual pending-target
@@ -293,7 +294,7 @@ UT_TEST(capacity_wake_does_not_bypass_fresh_target_recheck)
 		UT_ASSERT_EQ(
 			cluster_heap_itl_prepare_prepared_undo(NULL, 1, NULL, 700, true, &receipt, 64,
 												   &invalidated, &reason, &capacity_deadline,
-												   &content_unlocked, NULL),
+												   &content_unlocked, NULL, NULL),
 			i == 0 ? CLUSTER_HEAP_PREPARED_UNDO_READY : CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED);
 		UT_ASSERT_EQ(invalidated, i != 0);
 		UT_ASSERT(!content_unlocked);
@@ -320,7 +321,7 @@ UT_TEST(full_lock_routes_through_supplied_retry_context)
 		retry_action = actions[i];
 		UT_ASSERT_EQ(cluster_heap_itl_prepare_prepared_undo(NULL, 1, NULL, 700, true, &receipt, 64,
 															&invalidated, &reason, &deadline,
-															&unlocked, &retry),
+															&unlocked, &retry, NULL),
 					 retry_action == CLUSTER_ITL_WOULD_BLOCK
 						 ? CLUSTER_HEAP_PREPARED_UNDO_WOULD_BLOCK
 						 : CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED);

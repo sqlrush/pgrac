@@ -1,22 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * cluster_page_image_compare.h
- *	  Resident page image comparison.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/include/cluster/cluster_page_image_compare.h
- *
- * NOTES
- *	  Compare two resident images for the same authenticated mutation.
- *
- *-------------------------------------------------------------------------
- */
+/* Compare two resident images for the same authenticated mutation. */
 #ifndef CLUSTER_PAGE_IMAGE_COMPARE_H
 #define CLUSTER_PAGE_IMAGE_COMPARE_H
 

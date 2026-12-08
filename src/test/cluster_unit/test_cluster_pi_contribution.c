@@ -1,24 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_pi_contribution.c
- *	  Test past-image contributions to page acquisition.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_pi_contribution.c
- *
- * NOTES
- *	  Live PI contribution planning shares the original decoders and
- *	  boundaries. Reuse the SIDE test environment without running its
- *	  independent suite.
- *
- *-------------------------------------------------------------------------
- */
+/* Live PI contribution planning shares the original decoders and boundaries.
+ * Reuse the SIDE test environment without running its independent suite. */
 int side_xact_fixture_main(void);
 #define main side_xact_fixture_main
 #include "test_cluster_side_xact.c"

@@ -1,23 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_wait_resources.c
- *	  Test collection of transaction wait resources.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_wait_resources.c
- *
- * NOTES
- *	  Exercise the extracted production TX resource collector, not a
- *	  second model.
- *
- *-------------------------------------------------------------------------
- */
+/* Exercise the extracted production TX resource collector, not a second model. */
 #define USE_PGRAC_CLUSTER 1
 #include "postgres.h"
 #include "cluster/cluster_content_trace.h"

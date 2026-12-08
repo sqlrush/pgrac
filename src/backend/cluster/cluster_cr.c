@@ -798,7 +798,7 @@ cluster_cr_build_on_holder_step(uint32 slot_index, uint64 slot_generation, bool 
 		|| page_header->pd_lower > page_header->pd_upper
 		|| page_header->pd_upper > page_header->pd_special
 		|| page_header->pd_special < SizeOfPageHeaderData || page_header->pd_special > BLCKSZ
-		|| BLCKSZ - page_header->pd_special < CLUSTER_ITL_SPECIAL_SIZE) {
+		|| BLCKSZ - page_header->pd_special < CLUSTER_ITL_SPECIAL_SIZE_V1) {
 		*reason_out = CLUSTER_CR_BUILD_BAD_UNDO;
 		return CLUSTER_R4_CR_STEP_FAIL;
 	}

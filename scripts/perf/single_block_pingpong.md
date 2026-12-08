@@ -72,6 +72,13 @@ Client count, duration, CPU sampling mode and configuration are frozen across th
 group has a 600-second limit including capture and accounting.
 
 Each turn waits for autocommit completion before advancing to the next node.
+Before starting `pi_snapshot` and arming the first trace segment of each
+scenario, the driver polls `cluster_dump_state()` (`category = 'ctrc'`) on all
+four control connections until every active CTRC counter (`origin_open`,
+`origin_sealing`, `participant_open`, `participant_draining`,
+`participant_ack_ready`, `receipt_prepared`, `receipt_applied`) reads zero
+across two consecutive checks with zero `*_blocked` counters, recording the
+settlement receipt under `ctrc_settle` in `result.json`.
 After 1,024 calls the driver seals,
 exports and releases the four finite traces before resuming the same schedule
 and tag. Each scenario accumulates at least 60 seconds of timed calls.

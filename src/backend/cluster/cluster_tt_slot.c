@@ -147,7 +147,9 @@ typedef struct ClusterTTSlotShmem {
 	/* A validated own shutdown checkpoint, never a new GC permission. */
 	pg_atomic_uint64 startup_checkpoint_scn;
 	pg_atomic_uint64 startup_checkpoint_next_xid;
-	pg_atomic_uint32 startup_checkpoint_state; /* 0 absent, 1 captured, 2 clean, 3 refused */
+	/* 0 absent, 1 captured_with_scn, 2 clean_with_scn, 3 refused,
+	 * 4 captured_cycle_only, 5 clean_cycle_only */
+	pg_atomic_uint32 startup_checkpoint_state;
 
 	/* spec-3.13 D5: entries refused for recycle because wrap reached
 	 * TT_WRAP_MAX (ABA fail-fast guard; cleared only by whole-segment
@@ -406,33 +408,50 @@ cluster_tt_slot_note_gated_recycle_horizon(SCN horizon)
 void
 cluster_tt_slot_capture_startup_checkpoint(SCN scn, FullTransactionId next_xid)
 {
+	bool valid_scn;
+
 	if (ClusterTTSlotShm == NULL)
 		return;
-	if (pg_atomic_read_u32(&ClusterTTSlotShm->startup_checkpoint_state) != 0 || !SCN_VALID(scn)
-		|| scn_node_id(scn) != cluster_node_id || EpochFromFullTransactionId(next_xid) != 0
+	if (pg_atomic_read_u32(&ClusterTTSlotShm->startup_checkpoint_state) != 0
+		|| EpochFromFullTransactionId(next_xid) != 0
 		|| !TransactionIdIsNormal(XidFromFullTransactionId(next_xid))) {
 		pg_atomic_write_u32(&ClusterTTSlotShm->startup_checkpoint_state, 3);
 		return;
 	}
-	pg_atomic_write_u64(&ClusterTTSlotShm->startup_checkpoint_scn, scn);
+	/*
+	 * PGRAC: a fresh initdb shutdown checkpoint can carry InvalidScn (or
+	 * another node's bootstrap SCN).  Never grant startup_committed_bound in
+	 * that case (state 4 -> 5), while retaining next_xid so this clean cycle's
+	 * new transactions (>= next_xid) remain distinguishable from pre-start
+	 * xids without adding any shared-memory field.
+	 */
+	valid_scn = SCN_VALID(scn) && scn_node_id(scn) == cluster_node_id;
+	pg_atomic_write_u64(&ClusterTTSlotShm->startup_checkpoint_scn, valid_scn ? scn : InvalidScn);
 	pg_atomic_write_u64(&ClusterTTSlotShm->startup_checkpoint_next_xid,
 						U64FromFullTransactionId(next_xid));
 	pg_write_barrier();
-	pg_atomic_write_u32(&ClusterTTSlotShm->startup_checkpoint_state, 1);
+	pg_atomic_write_u32(&ClusterTTSlotShm->startup_checkpoint_state, valid_scn ? 1 : 4);
 }
 
 void
 cluster_tt_slot_confirm_clean_start(bool clean, int startup_prepared_count)
 {
 	uint32 state;
+	uint32 next_state = 3;
+
 	if (ClusterTTSlotShm == NULL)
 		return;
 	state = pg_atomic_read_u32(&ClusterTTSlotShm->startup_checkpoint_state);
+	if (clean && startup_prepared_count == 0) {
+		if (state == 1 || state == 2)
+			next_state = 2;
+		else if (state == 4 || state == 5)
+			next_state = 5;
+	}
 	/* Prepared transactions survive clean shutdown and may commit later.
 	 * Refuse the whole startup bound before admission if any were recovered;
 	 * a later empty runtime list must never undo this decision. */
-	pg_atomic_write_u32(&ClusterTTSlotShm->startup_checkpoint_state,
-						clean && startup_prepared_count == 0 && (state == 1 || state == 2) ? 2 : 3);
+	pg_atomic_write_u32(&ClusterTTSlotShm->startup_checkpoint_state, next_state);
 }
 
 /* Only the origin resolver may combine this bound with a complete scan,
@@ -1289,6 +1308,35 @@ cluster_tt_slot_max_recycle_horizon(void)
 	if (ClusterTTSlotShm == NULL)
 		return InvalidScn;
 	return (SCN)pg_atomic_read_u64(&ClusterTTSlotShm->retention_max_recycle_horizon);
+}
+
+/*
+ * PGRAC: a volatile recycle horizon proves only this clean startup cycle's
+ * lost slots (xid >= startup_checkpoint_next_xid).  Pre-start xids need the
+ * independent clean-checkpoint proof; crash or prepared startups stay
+ * fail-closed here rather than letting a later recycle bound an older xid.
+ */
+SCN
+cluster_tt_slot_recycle_bound_for_xid(TransactionId xid)
+{
+	uint32 state;
+	uint64 cutoff;
+
+	if (ClusterTTSlotShm == NULL || !TransactionIdIsNormal(xid))
+		return InvalidScn;
+	state = pg_atomic_read_u32(&ClusterTTSlotShm->startup_checkpoint_state);
+	if (state != 2 && state != 5)
+		return InvalidScn;
+	pg_read_barrier();
+	cutoff = pg_atomic_read_u64(&ClusterTTSlotShm->startup_checkpoint_next_xid);
+	if (cutoff == 0 || cutoff > UINT32_MAX || !TransactionIdIsNormal((TransactionId)cutoff)
+		|| xid < cutoff)
+		return InvalidScn;
+	pg_read_barrier();
+	state = pg_atomic_read_u32(&ClusterTTSlotShm->startup_checkpoint_state);
+	if (state != 2 && state != 5)
+		return InvalidScn;
+	return cluster_tt_slot_max_recycle_horizon();
 }
 
 /*

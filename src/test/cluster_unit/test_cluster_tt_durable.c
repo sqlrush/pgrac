@@ -77,6 +77,7 @@ scn_time_cmp(SCN a, SCN b)
 #include "cluster/cluster_undo_segment.h"
 #include "cluster/cluster_undo_smgr.h"
 #include "cluster/storage/cluster_undo_alloc.h" /* spec-3.22: file_exists prototype */
+#include "cluster/storage/cluster_undo_block0.h"
 #include "cluster/storage/cluster_undo_block0_current.h"
 #include "cluster/storage/cluster_undo_xlog.h"
 
@@ -966,6 +967,67 @@ cluster_undo_smgr_header_writer_close(int fd)
 }
 
 static uint32 g_read_block_absent_once_segment;
+static bool g_own_scan_override_enabled;
+static uint32 g_own_scan_override_segment;
+static ClusterUndoBlock0Result g_own_scan_override_result = CLUSTER_UNDO_BLOCK0_OK;
+static int g_own_scan_calls;
+static int g_own_scan_blocking_calls;
+static int g_own_scan_fail_second_calls;
+static ClusterUndoBlock0Result g_own_scan_second_result = CLUSTER_UNDO_BLOCK0_OK;
+static uint32 g_own_scan_busy_segment;
+static int g_own_scan_busy_remaining;
+static bool g_own_scan_saw_first_busy;
+static bool g_own_scan_saw_later_segment_before_retry;
+static ClusterUndoBlock0Result g_own_scan_after_busy_result = CLUSTER_UNDO_BLOCK0_OK;
+
+ClusterUndoBlock0Result
+cluster_undo_block0_copy_for_own_scan(uint8 owner_instance, uint32 segment_id,
+									  ClusterUndoPathIntent intent, char private_page[BLCKSZ])
+{
+	g_own_scan_calls++;
+	if (g_own_scan_saw_first_busy && segment_id > g_own_scan_busy_segment)
+		g_own_scan_saw_later_segment_before_retry = true;
+	if (g_own_scan_busy_segment != 0 && segment_id == g_own_scan_busy_segment) {
+		if (g_own_scan_busy_remaining > 0) {
+			g_own_scan_busy_remaining--;
+			g_own_scan_saw_first_busy = true;
+			return CLUSTER_UNDO_BLOCK0_CAPACITY_UNAVAILABLE;
+		}
+		if (g_own_scan_after_busy_result != CLUSTER_UNDO_BLOCK0_OK)
+			return g_own_scan_after_busy_result;
+	}
+	if (g_own_scan_override_enabled && segment_id == g_own_scan_override_segment) {
+		if (g_own_scan_fail_second_calls > 0 && g_own_scan_calls >= g_own_scan_fail_second_calls)
+			return g_own_scan_second_result;
+		return g_own_scan_override_result;
+	}
+	if (!cluster_undo_smgr_read_block(intent, segment_id, owner_instance, 0, private_page))
+		return CLUSTER_UNDO_BLOCK0_NOT_FOUND;
+	return CLUSTER_UNDO_BLOCK0_OK;
+}
+
+ClusterUndoBlock0Result
+cluster_undo_block0_copy_for_own_scan_blocking(uint8 owner_instance, uint32 segment_id,
+											   ClusterUndoPathIntent intent,
+											   char private_page[BLCKSZ])
+{
+	g_own_scan_blocking_calls++;
+	if (g_own_scan_busy_segment != 0 && segment_id == g_own_scan_busy_segment
+		&& g_own_scan_after_busy_result != CLUSTER_UNDO_BLOCK0_OK)
+		return g_own_scan_after_busy_result;
+	if (g_own_scan_override_enabled && segment_id == g_own_scan_override_segment) {
+		if (g_own_scan_fail_second_calls > 0 && g_own_scan_second_result != CLUSTER_UNDO_BLOCK0_OK
+			&& g_own_scan_second_result != CLUSTER_UNDO_BLOCK0_CAPACITY_UNAVAILABLE)
+			return g_own_scan_second_result;
+		if (g_own_scan_override_result != CLUSTER_UNDO_BLOCK0_OK
+			&& g_own_scan_override_result != CLUSTER_UNDO_BLOCK0_NOT_FOUND
+			&& g_own_scan_override_result != CLUSTER_UNDO_BLOCK0_CAPACITY_UNAVAILABLE)
+			return g_own_scan_override_result;
+	}
+	if (!cluster_undo_smgr_read_block(intent, segment_id, owner_instance, 0, private_page))
+		return CLUSTER_UNDO_BLOCK0_NOT_FOUND;
+	return CLUSTER_UNDO_BLOCK0_OK;
+}
 
 bool
 cluster_undo_smgr_read_block(ClusterUndoPathIntent intent pg_attribute_unused(), uint32 segment_id,
@@ -1067,6 +1129,18 @@ reset_current_write_mock(void)
 	memset(g_canned_block, 0, sizeof(g_canned_block));
 	g_read_block_ok = true;
 	g_read_block_calls = 0;
+	g_own_scan_override_enabled = false;
+	g_own_scan_override_segment = 0;
+	g_own_scan_override_result = CLUSTER_UNDO_BLOCK0_OK;
+	g_own_scan_calls = 0;
+	g_own_scan_blocking_calls = 0;
+	g_own_scan_fail_second_calls = 0;
+	g_own_scan_second_result = CLUSTER_UNDO_BLOCK0_OK;
+	g_own_scan_busy_segment = 0;
+	g_own_scan_busy_remaining = 0;
+	g_own_scan_saw_first_busy = false;
+	g_own_scan_saw_later_segment_before_retry = false;
+	g_own_scan_after_busy_result = CLUSTER_UNDO_BLOCK0_OK;
 	g_allocator_owner = (ClusterTTSlotCurrentOwner){
 		.segment_id = 1,
 		.xid = 100,
@@ -3287,9 +3361,242 @@ UT_TEST(test_locate_any_state_incomplete_scan_fails_closed)
 	g_unreadable_existing_segment = 0;
 }
 
-/* The initial open can precede a complete first publication while the later
- * existence probe follows it. The scan must read that image, not skip it or
- * call it unreadable based only on the earlier open. */
+/* Corrupt or unpublished block-zero reads must still fail closed immediately,
+ * while background cleaner scans treat a contended writer lock as best-effort. */
+UT_TEST(test_resolve_and_locate_fail_closed_when_block0_scan_busy_or_corrupt)
+{
+	const ClusterUndoBlock0Result failures[] = {
+		CLUSTER_UNDO_BLOCK0_IDENTITY_MISMATCH,
+		CLUSTER_UNDO_BLOCK0_NOT_PUBLISHED,
+	};
+	ClusterUndoCleanerPassStats stats;
+	size_t i;
+
+	for (i = 0; i < lengthof(failures); i++) {
+		SCN got = InvalidScn;
+
+		cluster_node_id = 0;
+		g_read_block_ok = true;
+		g_canned_block_segment = 1;
+		g_unreadable_existing_segment = 0;
+		g_own_scan_busy_segment = 0;
+		g_own_scan_busy_remaining = 0;
+		g_own_scan_after_busy_result = CLUSTER_UNDO_BLOCK0_OK;
+		memset(g_canned_block, 0, sizeof(g_canned_block));
+		seed_block_slot(3, TT_SLOT_COMMITTED, 12345, scn_encode(1, 77));
+
+		g_own_scan_override_enabled = true;
+		g_own_scan_override_segment = 1;
+		g_own_scan_override_result = failures[i];
+		g_own_scan_fail_second_calls = 0;
+		g_own_scan_calls = 0;
+
+		/* Corrupt or unpublished headers must fail closed rather than falling
+		 * through to raw pread or reporting RECYCLED_ZERO_MATCH. */
+		UT_ASSERT_EQ((int)cluster_tt_slot_durable_resolve_by_xid(12345, CLUSTER_TT_WRAP_ANY, &got,
+																 NULL, NULL, NULL),
+					 (int)CLUSTER_TT_DURABLE_SCAN_UNAVAILABLE);
+		UT_ASSERT(g_own_scan_calls > 0);
+		UT_ASSERT(!SCN_VALID(got));
+
+		g_own_scan_calls = 0;
+		UT_ASSERT_EQ(
+			(int)cluster_tt_slot_durable_locate_any_by_xid_origin(0, 12345, NULL, NULL, NULL, NULL),
+			(int)CLUSTER_TT_DURABLE_LOCATE_SCAN_UNAVAILABLE);
+		UT_ASSERT(g_own_scan_calls > 0);
+
+		memset(&stats, 0, sizeof(stats));
+		g_own_scan_calls = 0;
+		UT_ASSERT(!cluster_undo_segment_tt_header_scan_pass(1, 1, scn_encode(1, 100), &stats));
+		UT_ASSERT(g_own_scan_calls > 0);
+		UT_ASSERT_EQ(stats.segments_scanned, 0);
+	}
+
+	/* Background cleaner inventory scan stays non-blocking on writer contention. */
+	memset(&stats, 0, sizeof(stats));
+	g_own_scan_override_enabled = true;
+	g_own_scan_override_segment = 1;
+	g_own_scan_override_result = CLUSTER_UNDO_BLOCK0_CAPACITY_UNAVAILABLE;
+	g_own_scan_calls = 0;
+	UT_ASSERT(!cluster_undo_segment_tt_header_scan_pass(1, 1, scn_encode(1, 100), &stats));
+	UT_ASSERT(g_own_scan_calls > 0);
+	UT_ASSERT_EQ(stats.segments_scanned, 0);
+	g_own_scan_override_enabled = false;
+}
+
+/*
+ * Lock contention on an own block-zero writer must not turn a durable TT scan
+ * into SCAN_UNAVAILABLE: busy segments are skipped on pass 1, resampled after
+ * the rest of the range, and resolved via blocking shared lock if still busy.
+ */
+UT_TEST(test_resolve_and_locate_succeed_when_block0_writer_lock_contended)
+{
+	SCN got = InvalidScn;
+	uint16 seg = 0;
+	uint16 slot = 0;
+	uint8 status = TT_SLOT_INVALID;
+
+	/* Pass 1 busy -> skip and scan remaining segments -> pass 2 resample succeeds. */
+	cluster_node_id = 0;
+	g_read_block_ok = true;
+	g_canned_block_segment = 1;
+	g_unreadable_existing_segment = 0;
+	g_own_scan_override_enabled = false;
+	g_own_scan_after_busy_result = CLUSTER_UNDO_BLOCK0_OK;
+	memset(g_canned_block, 0, sizeof(g_canned_block));
+	seed_block_slot(3, TT_SLOT_COMMITTED, 12345, scn_encode(1, 77));
+
+	g_own_scan_busy_segment = 1;
+	g_own_scan_busy_remaining = 1;
+	g_own_scan_saw_first_busy = false;
+	g_own_scan_saw_later_segment_before_retry = false;
+	g_own_scan_calls = 0;
+	g_own_scan_blocking_calls = 0;
+	UT_ASSERT_EQ((int)cluster_tt_slot_durable_resolve_by_xid(12345, CLUSTER_TT_WRAP_ANY, &got, &seg,
+															 &slot, NULL),
+				 (int)CLUSTER_TT_DURABLE_RESOLVED_SCN);
+	UT_ASSERT(g_own_scan_saw_later_segment_before_retry);
+	UT_ASSERT_EQ(g_own_scan_blocking_calls, 0);
+	UT_ASSERT_EQ(got, scn_encode(1, 77));
+	UT_ASSERT_EQ(seg, 1);
+	UT_ASSERT_EQ(slot, 3);
+
+	g_own_scan_busy_segment = 1;
+	g_own_scan_busy_remaining = 1;
+	g_own_scan_saw_first_busy = false;
+	g_own_scan_saw_later_segment_before_retry = false;
+	g_own_scan_calls = 0;
+	g_own_scan_blocking_calls = 0;
+	seg = 0;
+	slot = 0;
+	UT_ASSERT_EQ(
+		(int)cluster_tt_slot_durable_locate_any_by_xid_origin(0, 12345, &seg, &slot, NULL, &status),
+		(int)CLUSTER_TT_DURABLE_LOCATE_FOUND);
+	UT_ASSERT(g_own_scan_saw_later_segment_before_retry);
+	UT_ASSERT_EQ(g_own_scan_blocking_calls, 0);
+	UT_ASSERT_EQ(seg, 1);
+	UT_ASSERT_EQ(slot, 3);
+	UT_ASSERT_EQ(status, TT_SLOT_COMMITTED);
+
+	/* Still busy across non-blocking passes -> blocking shared acquire succeeds. */
+	g_own_scan_busy_segment = 1;
+	g_own_scan_busy_remaining = 10;
+	g_own_scan_saw_first_busy = false;
+	g_own_scan_saw_later_segment_before_retry = false;
+	g_own_scan_blocking_calls = 0;
+	got = InvalidScn;
+	seg = 0;
+	slot = 0;
+	UT_ASSERT_EQ((int)cluster_tt_slot_durable_resolve_by_xid(12345, CLUSTER_TT_WRAP_ANY, &got, &seg,
+															 &slot, NULL),
+				 (int)CLUSTER_TT_DURABLE_RESOLVED_SCN);
+	UT_ASSERT(g_own_scan_saw_later_segment_before_retry);
+	UT_ASSERT_EQ(g_own_scan_blocking_calls, 1);
+	UT_ASSERT_EQ(got, scn_encode(1, 77));
+	UT_ASSERT_EQ(seg, 1);
+	UT_ASSERT_EQ(slot, 3);
+
+	g_own_scan_busy_segment = 1;
+	g_own_scan_busy_remaining = 10;
+	g_own_scan_blocking_calls = 0;
+	seg = 0;
+	slot = 0;
+	status = TT_SLOT_INVALID;
+	UT_ASSERT_EQ(
+		(int)cluster_tt_slot_durable_locate_any_by_xid_origin(0, 12345, &seg, &slot, NULL, &status),
+		(int)CLUSTER_TT_DURABLE_LOCATE_FOUND);
+	UT_ASSERT_EQ(g_own_scan_blocking_calls, 1);
+	UT_ASSERT_EQ(seg, 1);
+	UT_ASSERT_EQ(slot, 3);
+	UT_ASSERT_EQ(status, TT_SLOT_COMMITTED);
+
+	/* Contended writer on an unrelated segment still yields complete 0-match. */
+	memset(g_canned_block, 0, sizeof(g_canned_block));
+	seed_block_slot(3, TT_SLOT_COMMITTED, 99999, scn_encode(1, 88));
+	g_own_scan_busy_segment = 1;
+	g_own_scan_busy_remaining = 10;
+	got = InvalidScn;
+	UT_ASSERT_EQ((int)cluster_tt_slot_durable_resolve_by_xid(12345, CLUSTER_TT_WRAP_ANY, &got, NULL,
+															 NULL, NULL),
+				 (int)CLUSTER_TT_DURABLE_RECYCLED_ZERO_MATCH);
+	g_own_scan_busy_remaining = 10;
+	UT_ASSERT_EQ(
+		(int)cluster_tt_slot_durable_locate_any_by_xid_origin(0, 12345, NULL, NULL, NULL, NULL),
+		(int)CLUSTER_TT_DURABLE_LOCATE_MISSING);
+
+	/* Busy on pass 1 followed by corrupt page on retry must still fail closed. */
+	g_own_scan_busy_segment = 1;
+	g_own_scan_busy_remaining = 1;
+	g_own_scan_after_busy_result = CLUSTER_UNDO_BLOCK0_IDENTITY_MISMATCH;
+	UT_ASSERT_EQ((int)cluster_tt_slot_durable_resolve_by_xid(12345, CLUSTER_TT_WRAP_ANY, &got, NULL,
+															 NULL, NULL),
+				 (int)CLUSTER_TT_DURABLE_SCAN_UNAVAILABLE);
+	g_own_scan_busy_remaining = 1;
+	UT_ASSERT_EQ(
+		(int)cluster_tt_slot_durable_locate_any_by_xid_origin(0, 12345, NULL, NULL, NULL, NULL),
+		(int)CLUSTER_TT_DURABLE_LOCATE_SCAN_UNAVAILABLE);
+
+	g_own_scan_busy_segment = 0;
+	g_own_scan_busy_remaining = 0;
+	g_own_scan_after_busy_result = CLUSTER_UNDO_BLOCK0_OK;
+}
+
+UT_TEST(test_resolve_resamples_publication_crossing_via_block0_scan)
+{
+	SCN got = InvalidScn;
+	uint16 seg = 0;
+	uint16 slot = 0;
+
+	cluster_node_id = 0;
+	g_read_block_ok = true;
+	g_canned_block_segment = 1;
+	g_unreadable_existing_segment = 1;
+	g_read_block_absent_once_segment = 1;
+	g_own_scan_override_enabled = false;
+	g_own_scan_busy_segment = 0;
+	g_own_scan_busy_remaining = 0;
+	g_own_scan_after_busy_result = CLUSTER_UNDO_BLOCK0_OK;
+	g_own_scan_calls = 0;
+	memset(g_canned_block, 0, sizeof(g_canned_block));
+	seed_block_slot(3, TT_SLOT_COMMITTED, 12345, scn_encode(1, 77));
+	UT_ASSERT_EQ(cluster_tt_slot_durable_resolve_by_xid_origin(0, 12345, CLUSTER_TT_WRAP_ANY, &got,
+															   &seg, &slot, NULL),
+				 CLUSTER_TT_DURABLE_RESOLVED_SCN);
+	UT_ASSERT(g_own_scan_calls >= 2);
+	UT_ASSERT_EQ(got, scn_encode(1, 77));
+	UT_ASSERT_EQ(seg, 1);
+	UT_ASSERT_EQ(slot, 3);
+
+	/* If the second attempt after file_exists hits a busy writer lock, the
+	 * segment enters busy-retry / blocking shared read and must still succeed. */
+	g_own_scan_override_enabled = true;
+	g_own_scan_override_segment = 1;
+	g_own_scan_override_result = CLUSTER_UNDO_BLOCK0_NOT_FOUND;
+	g_own_scan_fail_second_calls = 2;
+	g_own_scan_second_result = CLUSTER_UNDO_BLOCK0_CAPACITY_UNAVAILABLE;
+	g_own_scan_calls = 0;
+	got = InvalidScn;
+	seg = 0;
+	slot = 0;
+	UT_ASSERT_EQ(cluster_tt_slot_durable_resolve_by_xid_origin(0, 12345, CLUSTER_TT_WRAP_ANY, &got,
+															   &seg, &slot, NULL),
+				 CLUSTER_TT_DURABLE_RESOLVED_SCN);
+	UT_ASSERT(g_own_scan_calls >= 2);
+	UT_ASSERT_EQ(got, scn_encode(1, 77));
+	UT_ASSERT_EQ(seg, 1);
+	UT_ASSERT_EQ(slot, 3);
+
+	/* If the second attempt after file_exists sees a corrupt header, fail closed. */
+	g_own_scan_second_result = CLUSTER_UNDO_BLOCK0_IDENTITY_MISMATCH;
+	g_own_scan_calls = 0;
+	UT_ASSERT_EQ(cluster_tt_slot_durable_resolve_by_xid_origin(0, 12345, CLUSTER_TT_WRAP_ANY, &got,
+															   &seg, &slot, NULL),
+				 CLUSTER_TT_DURABLE_SCAN_UNAVAILABLE);
+	g_own_scan_override_enabled = false;
+	g_own_scan_fail_second_calls = 0;
+	g_unreadable_existing_segment = 0;
+}
+
 UT_TEST(test_resolve_resamples_a_publication_crossing)
 {
 	SCN got = InvalidScn;
@@ -3767,7 +4074,7 @@ UT_TEST(test_revert_delete_identity_mismatch_failclosed)
 int
 main(int argc, char **argv)
 {
-	UT_PLAN(113);
+	UT_PLAN(116);
 
 	UT_RUN(test_layout_sizes);
 
@@ -3856,6 +4163,9 @@ main(int argc, char **argv)
 	UT_RUN(test_locate_any_state_reports_active_exact_identity);
 	UT_RUN(test_locate_any_state_distinguishes_missing_and_ambiguous);
 	UT_RUN(test_locate_any_state_incomplete_scan_fails_closed);
+	UT_RUN(test_resolve_and_locate_fail_closed_when_block0_scan_busy_or_corrupt);
+	UT_RUN(test_resolve_and_locate_succeed_when_block0_writer_lock_contended);
+	UT_RUN(test_resolve_resamples_publication_crossing_via_block0_scan);
 	UT_RUN(test_resolve_resamples_a_publication_crossing);
 	UT_RUN(test_locate_resamples_a_publication_crossing);
 

@@ -19256,6 +19256,96 @@ UT_TEST(test_v3_shutdown_observe_uses_native_checkpoint_counters)
 	v2_assert_primary_unchanged(published);
 }
 
+UT_TEST(test_v3_walr_pin_result_distinguishes_transient_unavailable_from_hard)
+{
+	const ClusterWalPinResult pins[]
+		= { CLUSTER_WAL_PIN_UNAVAILABLE, CLUSTER_WAL_PIN_STALE, CLUSTER_WAL_PIN_RELEASE_UNCERTAIN,
+			CLUSTER_WAL_PIN_INVALID };
+	const ClusterControlRootResult expected[]
+		= { CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE, CLUSTER_CONTROL_ROOT_STALE_TOKEN,
+			CLUSTER_CONTROL_ROOT_RELEASE_UNCERTAIN, CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT };
+
+	/* 1. checkpoint_v2_publish_work + 2. shutdown_v2_observe_work */
+	{
+		uint8 before[66048];
+		ClusterControlRootIdentity self;
+		ClusterControlRootSnapshot out;
+		ClusterControlRootFileToken token;
+		ControlFileData candidate, view;
+
+		(void)v3_retained_checkpoint_fixture(true, before, &self, &candidate);
+		test_walr_begin_calls = 0;
+		test_walr_end_calls = 0;
+		for (unsigned i = 0; i < lengthof(pins); i++) {
+			test_walr_begin_result = pins[i];
+			UT_ASSERT_EQ(cluster_control_root_v3_shutdown_checkpoint_publish(
+							 &self, &candidate, test_checkpoint_end, &out, &token, &view),
+						 expected[i]);
+			UT_ASSERT_EQ(test_actual_cf, NoLock);
+			v2_assert_primary_unchanged(before);
+		}
+		UT_ASSERT_EQ(test_walr_begin_calls, lengthof(pins));
+		UT_ASSERT_EQ(test_walr_end_calls, 0);
+		test_walr_begin_calls = 0;
+		test_walr_end_calls = 0;
+		test_walr_begin_result = CLUSTER_WAL_PIN_OK;
+		UT_ASSERT_EQ(cluster_control_root_v3_shutdown_checkpoint_publish(
+						 &self, &candidate, test_checkpoint_end, &out, &token, &view),
+					 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+		UT_ASSERT_EQ(test_actual_cf, NoLock);
+
+		ShutdownRequestPending = true;
+		for (unsigned i = 0; i < lengthof(pins); i++) {
+			test_walr_begin_result = pins[i];
+			UT_ASSERT_EQ(
+				cluster_control_root_v3_shutdown_observe(&test_checkpoint_prefix_ref, &out, &token),
+				expected[i]);
+			UT_ASSERT_EQ(test_actual_cf, NoLock);
+		}
+		test_walr_begin_result = CLUSTER_WAL_PIN_OK;
+		UT_ASSERT_EQ(
+			cluster_control_root_v3_shutdown_observe(&test_checkpoint_prefix_ref, &out, &token),
+			CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	}
+
+	/* 3. startup_checkpoint_publish + 4. startup_install_publish */
+	{
+		uint8 before[66048];
+		ControlRootImage root;
+		ControlFileData candidate;
+		ClusterWalStartupImage op = v3_startup_checkpoint_fixture(before, &root, &candidate);
+		ClusterWalStartupImage durable;
+		ClusterWalSourceRef writer;
+
+		if (ut_current_failed)
+			return;
+		for (unsigned i = 0; i < lengthof(pins); i++) {
+			test_walr_begin_result = pins[i];
+			UT_ASSERT_EQ(cluster_control_root_v3_startup_checkpoint(&op.claim.identity,
+																	op.operation_uuid, &candidate,
+																	test_checkpoint_end, &durable),
+						 expected[i]);
+			UT_ASSERT_EQ(test_actual_cf, NoLock);
+			v2_assert_primary_unchanged(before);
+		}
+		test_walr_begin_result = CLUSTER_WAL_PIN_OK;
+		UT_ASSERT_EQ(cluster_control_root_v3_startup_checkpoint(&op.claim.identity,
+																op.operation_uuid, &candidate,
+																test_checkpoint_end, &durable),
+					 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+
+		for (unsigned i = 0; i < lengthof(pins); i++) {
+			test_walr_begin_result = pins[i];
+			UT_ASSERT_EQ(cluster_control_root_v3_startup_install_writer(&durable, &writer),
+						 expected[i]);
+			UT_ASSERT_EQ(test_actual_cf, NoLock);
+		}
+		test_walr_begin_result = CLUSTER_WAL_PIN_OK;
+		UT_ASSERT_EQ(cluster_control_root_v3_startup_install_writer(&durable, &writer),
+					 CLUSTER_CONTROL_ROOT_OK_PRIMARY);
+	}
+}
+
 UT_TEST(test_v3_shutdown_observe_refuses_changed_native_checkpoint_counters)
 {
 	for (unsigned field = 0; field < 2; field++) {
@@ -22859,7 +22949,7 @@ main(int argc, char **argv)
 		UT_DONE();
 		return ut_failed_count ? 1 : 0;
 	}
-	UT_PLAN(449);
+	UT_PLAN(450);
 	UT_RUN(test_checkpoint_cf_refusal_cannot_hide_staging_discard_failure);
 	UT_RUN(test_clean_restart_without_provider_keeps_collective_exit_and_actual_install);
 	UT_RUN(test_clean_restart_without_provider_refuses_missing_exit_formation_and_fence);
@@ -23311,6 +23401,7 @@ main(int argc, char **argv)
 	UT_RUN(test_bootstrap_capacity_reobserves_after_collection);
 	UT_RUN(test_bootstrap_capacity_checks_nonlocal_content_not_just_file_presence);
 	UT_RUN(test_bootstrap_capacity_final_directory_replacement_is_not_pinned_success);
+	UT_RUN(test_v3_walr_pin_result_distinguishes_transient_unavailable_from_hard);
 	UT_DONE();
 
 	return ut_failed_count == 0 ? 0 : 1;

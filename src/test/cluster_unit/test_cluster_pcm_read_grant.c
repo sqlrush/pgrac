@@ -1,22 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_pcm_read_grant.c
- *	  Test PCM read grants.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_pcm_read_grant.c
- *
- * NOTES
- *	  First-disk grant executes the production PCM entry-lock owner.
- *
- *-------------------------------------------------------------------------
- */
+/* First-disk grant executes the production PCM entry-lock owner. */
 int pcm_read_grant_fixture_main(void);
 #define main pcm_read_grant_fixture_main
 #include "test_cluster_pcm_lock.c"

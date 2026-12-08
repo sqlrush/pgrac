@@ -7,8 +7,9 @@
 #
 #	  L1   ClusterPair startup + both nodes alive
 #	  L2   spec-3.1 N7 self-consumer:  SQL commit on node0 bumps
-#	       install_count + self_consumer_hit on node0 in every build;
-#	       proves D5/D6 install hook + N7 self-consumer wired
+#	       install_count in every build; assert builds additionally
+#	       bump lookup_hit_count + self_consumer_hit_count (> 0), while
+#	       non-assert builds report SQL NULL for self_consumer_hit_count
 #	  L3   spec-3.1 N7 abort path:  SQL ROLLBACK bumps install_count
 #	       (status=ABORTED entry installed)
 #	  L4   tt_status pg_cluster_state category has 7 keys
@@ -106,11 +107,20 @@ is($pair->node1->safe_psql('postgres', 'SELECT 1'),
 
 
 # ============================================================
-# L2: N7 self-consumer — local SQL commit bumps install + lookup_hit.
+# L2: N7 self-consumer -- local SQL commit bumps install_count;
+#     assert builds also bump lookup_hit + self_consumer_hit (> 0),
+#     while non-assert builds report SQL NULL for self_consumer_hit_count.
 # ============================================================
+my $debug_assertions = $pair->node0->safe_psql('postgres', 'SHOW debug_assertions');
+ok($debug_assertions eq 'on' || $debug_assertions eq 'off',
+	"L2 debug_assertions GUC is on or off (got '$debug_assertions')");
+
 my $install_before = tt_int($pair->node0, 'install_count');
 my $lookup_hit_before = tt_int($pair->node0, 'lookup_hit_count');
 my $self_consumer_before = tt_int($pair->node0, 'self_consumer_hit_count');
+my $self_consumer_isnull_before = $pair->node0->safe_psql('postgres',
+	q{SELECT value IS NULL FROM pg_cluster_state
+	  WHERE category='tt_status' AND key='self_consumer_hit_count'});
 
 $pair->node0->safe_psql('postgres', q{
 	CREATE TEMP TABLE spec_3_1_l2 (i int);
@@ -120,13 +130,28 @@ $pair->node0->safe_psql('postgres', q{
 my $install_after = tt_int($pair->node0, 'install_count');
 my $lookup_hit_after = tt_int($pair->node0, 'lookup_hit_count');
 my $self_consumer_after = tt_int($pair->node0, 'self_consumer_hit_count');
+my $self_consumer_isnull_after = $pair->node0->safe_psql('postgres',
+	q{SELECT value IS NULL FROM pg_cluster_state
+	  WHERE category='tt_status' AND key='self_consumer_hit_count'});
 
 cmp_ok($install_after - $install_before, '>=', 1,
 	"L2 install_count delta >= 1 on node0 after local commit");
-cmp_ok($lookup_hit_after - $lookup_hit_before, '>=', 1,
-	"L2 lookup_hit_count delta >= 1 (N7 self-consumer re-lookup)");
-cmp_ok($self_consumer_after - $self_consumer_before, '>=', 1,
-	"L2 self_consumer_hit_count delta >= 1 (N7 self-consumer runs in every build)");
+if ($debug_assertions eq 'on')
+{
+	is($self_consumer_isnull_after, 'f',
+		"L2 self_consumer_hit_count is non-NULL in assert build");
+	cmp_ok($lookup_hit_after - $lookup_hit_before, '>=', 1,
+		"L2 lookup_hit_count delta >= 1 (N7 self-consumer re-lookup in assert build)");
+	cmp_ok($self_consumer_after - $self_consumer_before, '>', 0,
+		"L2 self_consumer_hit_count delta > 0 (N7 self-consumer in assert build)");
+}
+else
+{
+	is($self_consumer_isnull_before, 't',
+		"L2 self_consumer_hit_count is SQL NULL before commit in non-assert build");
+	is($self_consumer_isnull_after, 't',
+		"L2 self_consumer_hit_count remains SQL NULL after commit in non-assert build");
+}
 
 
 # ============================================================

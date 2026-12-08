@@ -6241,6 +6241,12 @@ ClusterCfConsumerWaitSlice(uint64 before, const char *consumer, const char *oper
 	if (!cluster_cf_last_attempt_since(before, &observed)
 		|| !cluster_cf_attempt_wait_slice(&observed))
 		return false;
+	if (MyBackendType == B_STARTUP) {
+		TimestampTz deadline = cluster_phase3_startup_deadline();
+
+		if (deadline != 0 && GetCurrentTimestamp() >= deadline)
+			return false;
+	}
 	*waiting = observed;
 	if (!*logged) {
 		uint64 remaining = started_us != 0 ? cluster_checkpoint_wait_budget_remaining_us(started_us)
@@ -6294,10 +6300,39 @@ static void
 ClusterStartupConfigurationRequire(void)
 {
 	ClusterFormationWitnessResult last_proof = CLUSTER_FORMATION_WITNESS_READY;
+	TimestampTz wait_start;
+	TimestampTz last_report;
+	TimestampTz deadline;
+
+	if (cluster_shared_config && cluster_enabled && cluster_controlfile_shared_authority
+		&& cluster_conf_node_count() > 1) {
+		ClusterCfContractState contract = cluster_cf_contract_load(DataDir);
+
+		if (contract != CLUSTER_CF_CONTRACT_CROSSNODE_VERIFIED)
+			ereport(FATAL,
+					(errcode(ERRCODE_CLUSTER_STORAGE_CONTRACT_UNVERIFIED),
+					 errmsg("shared storage cross-node rename contract is not verified; aborting startup"),
+					 errdetail("PGRAC_FAMILY=CF_PHASE2 PGRAC_REASON=STORAGE_CONTRACT_UNVERIFIED "
+							   "node=%d configured_nodes=%d contract_state=%d",
+							   cluster_node_id, cluster_conf_node_count(), (int)contract),
+					 errhint("Confirm shared storage supports atomic cross-node rename visibility "
+							 "and that at least one peer node is reachable during startup. "
+							 "Review earlier \"cluster cf phase-2\" WARNING logs and "
+							 "cluster.cssd_heartbeat_interval_ms, then restart this node.")));
+	}
+
+	wait_start = GetCurrentTimestamp();
+	last_report = wait_start;
+	deadline = cluster_phase3_startup_deadline();
+	if (deadline == 0)
+		deadline = TimestampTzPlusMilliseconds(
+			wait_start, (int64)(cluster_phase3_timeout > 0 ? cluster_phase3_timeout : 600) * 1000);
 
 	for (;;) {
 		ClusterConfigMountResult result;
 		ClusterFormationWitnessResult proof;
+		TimestampTz now;
+
 		HandleStartupProcInterrupts();
 		CHECK_FOR_INTERRUPTS();
 		ResetLatch(MyLatch);
@@ -6325,6 +6360,49 @@ ClusterStartupConfigurationRequire(void)
 			ereport(FATAL, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 							errmsg("shared configuration is incompatible with mounted members"),
 							errdetail("PGRAC_REASON=CONFIG_COMMON_MISMATCH")));
+		now = GetCurrentTimestamp();
+		if (now >= deadline) {
+			char missing_peers[256];
+			uint64 admitted_mask = 0;
+			int64 elapsed_ms = (now - wait_start) / 1000;
+
+			(void)cluster_config_members_format_missing_peers(missing_peers, sizeof(missing_peers),
+															  &admitted_mask);
+			ereport(FATAL,
+					(errcode(ERRCODE_CLUSTER_PHASE_TRANSITION_TIMEOUT),
+					 errmsg("startup timed out waiting for shared configuration mount proof from "
+							"required cluster members"),
+					 errdetail("PGRAC_FAMILY=SHARED_CONFIG_MOUNT PGRAC_REASON=MOUNT_WAIT_TIMEOUT "
+							   "node=%d witness_result=%d mount_result=%d missing_peers=[%s] "
+							   "admitted_mask=0x%016" INT64_MODIFIER "x elapsed_ms=" INT64_FORMAT,
+							   cluster_node_id, (int)proof, (int)result, missing_peers,
+							   admitted_mask, elapsed_ms),
+					 errhint("Inspect missing peer nodes for startup failures (such as SQLSTATE "
+							 "58R18 storage contract errors) or interconnect/quorum failures, "
+							 "resolve them, and restart the cluster.")));
+		}
+		if (TimestampDifferenceExceeds(last_report, now, 5000)) {
+			char missing_peers[256];
+			uint64 admitted_mask = 0;
+			int64 elapsed_ms = (now - wait_start) / 1000;
+			int64 remaining_ms = (deadline - now) / 1000;
+
+			(void)cluster_config_members_format_missing_peers(missing_peers, sizeof(missing_peers),
+															  &admitted_mask);
+			ereport(WARNING,
+					(errmsg("startup waiting for cluster shared configuration mount proof from "
+							"required members (elapsed " INT64_FORMAT " s)",
+							elapsed_ms / 1000),
+					 errdetail("PGRAC_FAMILY=SHARED_CONFIG_MOUNT PGRAC_REASON=MOUNT_WAIT_PENDING "
+							   "node=%d witness_result=%d mount_result=%d missing_peers=[%s] "
+							   "admitted_mask=0x%016" INT64_MODIFIER "x elapsed_ms=" INT64_FORMAT
+							   " remaining_ms=" INT64_FORMAT,
+							   cluster_node_id, (int)proof, (int)result, missing_peers,
+							   admitted_mask, elapsed_ms, remaining_ms),
+					 errhint("Check missing peer nodes for startup failures (such as SQLSTATE "
+							 "58R18 storage contract errors), interconnect loss, or quorum loss.")));
+			last_report = now;
+		}
 		(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 20,
 						WAIT_EVENT_CLUSTER_STARTUP_PHASE_3);
 	}
@@ -6635,6 +6713,8 @@ ClusterStartupWriterBegin(const EndOfWalRecoveryInfo *input)
 	const char *operation = "read";
 	unsigned step = 0;
 	bool wait_logged = false;
+	bool retry_logged = false;
+	TimestampTz deadline;
 	ClusterCfAttemptObservation waiting = { 0 };
 
 	if (input == NULL || MyBackendType != B_STARTUP || !cluster_shared_config || !cluster_enabled
@@ -6659,6 +6739,11 @@ ClusterStartupWriterBegin(const EndOfWalRecoveryInfo *input)
 		|| ControlFile->checkPointCopy.ThisTimeLineID != selected.timeline)
 		ereport(FATAL, (errcode(ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE),
 						errmsg("native recovery result contradicts its selected clean input")));
+	deadline = cluster_phase3_startup_deadline();
+	if (deadline == 0)
+		deadline = TimestampTzPlusMilliseconds(
+			GetCurrentTimestamp(),
+			(int64)(cluster_phase3_timeout > 0 ? cluster_phase3_timeout : 600) * 1000);
 	for (;;) {
 		uint64 before;
 
@@ -6694,8 +6779,24 @@ ClusterStartupWriterBegin(const EndOfWalRecoveryInfo *input)
 							errmsg("failed native WAL preparation retained a local binding")));
 		if (result == CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE
 			&& ClusterCfConsumerWaitSlice(before, "startup_writer", operation, 0, &wait_logged,
-										  &waiting))
+										  &waiting)) {
+			if (GetCurrentTimestamp() < deadline)
+				goto wait_for_owner;
+		} else if ((result == CLUSTER_CONTROL_ROOT_CAS_CONFLICT
+					|| result == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT)
+				   && GetCurrentTimestamp() < deadline) {
+			if (!retry_logged) {
+				retry_logged = true;
+				ereport(
+					LOG,
+					(errmsg(
+						 "native successor WAL binding waiting for transient control-root state"),
+					 errdetail("PGRAC_FAMILY=CONTROL_ROOT PGRAC_REASON=STARTUP_WAL_ROUTE_RETRY "
+							   "operation=%s result=%d",
+							   operation, (int)result)));
+			}
 			goto wait_for_owner;
+		}
 		if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 			break;
 		if (step < 2 && memcmp(&routed, &selected, sizeof(selected)) != 0) {
@@ -7325,8 +7426,10 @@ StartupXLOG(void)
 					 errdetail("PGRAC_FAMILY=CONTROL_ROOT PGRAC_REASON=COLD_START_PURPOSE_PENDING "
 							   "native_state=%d checkpoint=%X/%X",
 							   (int) ControlFile->state, LSN_FORMAT_ARGS(ControlFile->checkPoint)),
-					 errhint("Preserve the sealed WAL and ROOT. Shared crash restart requires "
-							 "typed recovery completion and its recovered successor.")));
+					 errhint("Shared-config crash restart is not supported in this release. "
+							 "Stop restarting this cluster and preserve the sealed WAL, shared "
+							 "control root, voting disks, and logs; do not clear voting disks or "
+							 "run pg_resetwal to bypass this refusal.")));
 #endif
 		UpdateControlFile();
 
@@ -8821,8 +8924,15 @@ ClusterStartupCheckpointPublish(const ControlFileData *candidate, XLogRecPtr end
 	ClusterControlRootFileToken token;
 	ControlFileData selected;
 	bool durable_selected = false, install_selected = false, wait_logged = false;
+	bool walr_wait_logged = false;
+	TimestampTz deadline = cluster_phase3_startup_deadline();
 	ClusterCfAttemptObservation waiting = { 0 };
 	uint32 node = clusterStartupWriter.claim.identity.origin_node_id;
+
+	if (deadline == 0)
+		deadline = GetCurrentTimestamp()
+				   + (TimestampTz)(cluster_phase3_timeout > 0 ? cluster_phase3_timeout : 600)
+						 * USECS_PER_SEC;
 
 	if (MyBackendType != B_STARTUP || !cluster_shared_config || !cluster_enabled
 		|| !cluster_controlfile_shared_authority || !clusterStartupWriterBound
@@ -8874,6 +8984,16 @@ ClusterStartupCheckpointPublish(const ControlFileData *candidate, XLogRecPtr end
 				goto wait_for_owner;
 			ereport(ERROR, (errcode(ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE),
 							errmsg("could not read the installed native successor")));
+		}
+		if (result == CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE && GetCurrentTimestamp() < deadline) {
+			if (!walr_wait_logged) {
+				walr_wait_logged = true;
+				ereport(LOG, (errmsg("WAL retention wait continues under its original owner"),
+							  errdetail("PGRAC_FAMILY=WALR_WAIT consumer=startup_checkpoint "
+										"operation=%s result=%d",
+										operation, (int)result)));
+			}
+			goto wait_for_owner;
 		}
 		if (result != CLUSTER_CONTROL_ROOT_CAS_CONFLICT
 			&& !(result == CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE
@@ -8937,20 +9057,23 @@ wait_for_owner:
 	clusterStartupWriterInstalled = true;
 }
 
-/* PGRAC: an online wait yields to the original shutdown handler. This is
- * reached outside usable CF/WALR ownership; hard cleanup errors never enter
- * a retry branch and cannot be replaced by this cancellation.
+/* PGRAC: an online wait yields to the original shutdown handler without
+ * emitting an ERROR report. This is reached outside usable CF/WALR ownership;
+ * hard cleanup errors never enter a retry branch and cannot be replaced by
+ * this yield.
  * Author: SqlRush <sqlrush@gmail.com> */
-static void
+static bool
 ClusterCheckpointYieldForShutdown(bool online)
 {
 	if (online && (ShutdownRequestPending || cluster_normal_stop_requested())
-		&& !cluster_cf_held_is_usable(ShareLock) && !cluster_cf_held_is_usable(ExclusiveLock))
-		ereport(ERROR, (errcode(ERRCODE_QUERY_CANCELED),
-						errmsg("checkpoint interrupted to service normal shutdown")));
+		&& !cluster_cf_held_is_usable(ShareLock) && !cluster_cf_held_is_usable(ExclusiveLock)) {
+		ereport(LOG, (errmsg("checkpoint yielded to service normal shutdown")));
+		return true;
+	}
+	return false;
 }
 
-static void
+static bool
 ClusterCheckpointV3Prepare(int flags, ControlFileData *selected)
 {
 	ClusterWalSourceRef ref;
@@ -8961,7 +9084,7 @@ ClusterCheckpointV3Prepare(int flags, ControlFileData *selected)
 
 	if (MyBackendType == B_STARTUP && (flags & CHECKPOINT_END_OF_RECOVERY) != 0) {
 		ClusterStartupCheckpointPrepare(flags, selected);
-		return;
+		return true;
 	}
 
 	memset(selected, 0, sizeof(*selected));
@@ -8992,9 +9115,15 @@ ClusterCheckpointV3Prepare(int flags, ControlFileData *selected)
 
 		CHECK_FOR_INTERRUPTS();
 		ResetLatch(MyLatch);
-		ClusterCheckpointYieldForShutdown(!shutdown);
+		if (ClusterCheckpointYieldForShutdown(!shutdown)) {
+			memset(selected, 0, sizeof(*selected));
+			return false;
+		}
 		retiring = ClusterCfRetirementPending(&waiting);
-		ClusterCheckpointYieldForShutdown(!shutdown);
+		if (ClusterCheckpointYieldForShutdown(!shutdown)) {
+			memset(selected, 0, sizeof(*selected));
+			return false;
+		}
 		if (cluster_epoch_get_current() != epoch
 			|| !cluster_wal_thread_current_v2_ref(&observed)
 			|| memcmp(&observed, &ref, sizeof(ref)) != 0
@@ -9045,7 +9174,10 @@ ClusterCheckpointV3Prepare(int flags, ControlFileData *selected)
 		}
 		memset(selected, 0, sizeof(*selected));
 wait_for_owner:
-		ClusterCheckpointYieldForShutdown(!shutdown);
+	if (ClusterCheckpointYieldForShutdown(!shutdown)) {
+		memset(selected, 0, sizeof(*selected));
+		return false;
+	}
 		if (shutdown)
 			timeout_ms = cluster_checkpoint_wait_budget_charge(true, started_us, &ref, epoch);
 		(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
@@ -9065,9 +9197,10 @@ wait_for_owner:
 				(errcode(ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE),
 				 errmsg("root-v3 checkpoint input or read-authority release is unproven")));
 	}
+	return true;
 }
 
-static void
+static bool
 ClusterCheckpointV3Publish(const ControlFileData *candidate, XLogRecPtr end)
 {
 	ClusterWalSourceRef ref;
@@ -9078,11 +9211,13 @@ ClusterCheckpointV3Publish(const ControlFileData *candidate, XLogRecPtr end)
 	uint64 epoch = cluster_epoch_get_current();
 	bool shutdown = candidate->state == DB_SHUTDOWNED;
 	bool wait_logged = false;
+	bool walr_wait_logged = false;
+	TimestampTz walr_wait_started = 0;
 	ClusterCfAttemptObservation waiting = { 0 };
 
 	if (MyBackendType == B_STARTUP) {
 		ClusterStartupCheckpointPublish(candidate, end);
-		return;
+		return true;
 	}
 
 	if (!AmCheckpointerProcess() || !cluster_shared_config || !cluster_enabled
@@ -9107,9 +9242,11 @@ ClusterCheckpointV3Publish(const ControlFileData *candidate, XLogRecPtr end)
 
 		CHECK_FOR_INTERRUPTS();
 		ResetLatch(MyLatch);
-		ClusterCheckpointYieldForShutdown(!shutdown);
+		if (ClusterCheckpointYieldForShutdown(!shutdown))
+			return false;
 		retiring = ClusterCfRetirementPending(&waiting);
-		ClusterCheckpointYieldForShutdown(!shutdown);
+		if (ClusterCheckpointYieldForShutdown(!shutdown))
+			return false;
 		serving = cluster_serving_ready_check(&pending, NULL);
 		if (cluster_epoch_get_current() != epoch || cluster_reconfig_has_pending_prebump_stage()
 			|| !cluster_wal_thread_current_v2_ref(&observed) || memcmp(&observed, &ref, sizeof(ref)) != 0
@@ -9140,6 +9277,38 @@ ClusterCheckpointV3Publish(const ControlFileData *candidate, XLogRecPtr end)
 				(void)cluster_checkpoint_wait_budget_charge(false, started_us, &ref, epoch);
 			break;
 		}
+		if (result == CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE) {
+			if (shutdown) {
+				if (!walr_wait_logged) {
+					walr_wait_logged = true;
+					ereport(LOG, (errmsg("WAL retention wait continues under its original owner"),
+								  errdetail("PGRAC_FAMILY=WALR_WAIT consumer=checkpoint "
+											"operation=publish result=%d epoch=" UINT64_FORMAT,
+											(int)result, epoch)));
+				}
+				goto wait_for_owner;
+			} else {
+				TimestampTz now = GetCurrentTimestamp();
+				int limit_ms
+					= cluster_cf_enqueue_timeout_ms > 0 ? cluster_cf_enqueue_timeout_ms : 30000;
+
+				if (walr_wait_started == 0)
+					walr_wait_started = now;
+				if (!TimestampDifferenceExceeds(walr_wait_started, now, limit_ms)) {
+					if (!walr_wait_logged) {
+						walr_wait_logged = true;
+						ereport(LOG,
+								(errmsg("WAL retention wait continues under its original owner"),
+								 errdetail("PGRAC_FAMILY=WALR_WAIT consumer=checkpoint "
+										   "operation=publish result=%d epoch=" UINT64_FORMAT
+										   " limit_ms=%d",
+										   (int)result, epoch, limit_ms)));
+					}
+					goto wait_for_owner;
+				}
+				break;
+			}
+		}
 		if (result != CLUSTER_CONTROL_ROOT_CAS_CONFLICT
 			&& result != CLUSTER_CONTROL_ROOT_ADMISSION_PENDING
 			&& !(result == CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE
@@ -9147,11 +9316,12 @@ ClusterCheckpointV3Publish(const ControlFileData *candidate, XLogRecPtr end)
 											   &wait_logged, &waiting)))
 			break;
 wait_for_owner:
-		ClusterCheckpointYieldForShutdown(!shutdown);
-		if (shutdown)
-			timeout_ms = cluster_checkpoint_wait_budget_charge(true, started_us, &ref, epoch);
-		(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-						timeout_ms, WAIT_EVENT_CHECKPOINTER_MAIN);
+	if (ClusterCheckpointYieldForShutdown(!shutdown))
+		return false;
+	if (shutdown)
+		timeout_ms = cluster_checkpoint_wait_budget_charge(true, started_us, &ref, epoch);
+	(void)WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, timeout_ms,
+					WAIT_EVENT_CHECKPOINTER_MAIN);
 	}
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		ereport(ERROR,
@@ -9164,6 +9334,7 @@ wait_for_owner:
 	LWLockAcquire(ControlFileLock, LW_EXCLUSIVE);
 	*ControlFile = selected;
 	LWLockRelease(ControlFileLock);
+	return true;
 }
 #endif
 
@@ -9196,7 +9367,7 @@ wait_for_owner:
  * As a result, timing of actions is critical here and be careful to note that
  * this function will likely take minutes to execute on a busy system.
  */
-void
+bool
 CreateCheckPoint(int flags)
 {
 	bool		shutdown;
@@ -9238,7 +9409,8 @@ CreateCheckPoint(int flags)
 	 * transitions still need their separate owner. No CF skip grants permission. */
 	if (cluster_shared_config)
 	{
-		ClusterCheckpointV3Prepare(flags, &v3_checkpoint);
+		if (!ClusterCheckpointV3Prepare(flags, &v3_checkpoint))
+			return false;
 		if (fullPageWrites != Insert->fullPageWrites)
 			ereport(ERROR,
 					(errcode(ERRCODE_CLUSTER_CONTROLFILE_AUTHORITY_UNAVAILABLE),
@@ -9488,7 +9660,7 @@ CreateCheckPoint(int flags)
 #endif
 			ereport(DEBUG1,
 					(errmsg_internal("checkpoint skipped because system is idle")));
-			return;
+			return true;
 		}
 	}
 
@@ -9850,8 +10022,12 @@ CreateCheckPoint(int flags)
 #ifdef USE_PGRAC_CLUSTER
 	/* PGRAC: root publication precedes every post-checkpoint cleanup. No
 	 * outer CF, native content lock or critical section encloses this wait. */
-	if (cluster_shared_config)
-		ClusterCheckpointV3Publish(&v3_checkpoint, recptr);
+	if (cluster_shared_config) {
+		if (!ClusterCheckpointV3Publish(&v3_checkpoint, recptr)) {
+			update_checkpoint_display(flags, false, true);
+			return false;
+		}
+	}
 
 	/* PGRAC (S07): with this checkpoint's ROOT published, move the physical
 	 * retention lower forward when the complete retained input allows it.
@@ -10100,6 +10276,7 @@ CreateCheckPoint(int flags)
 	if (cf_x_taken)
 		cluster_cf_unlock(ExclusiveLock);
 #endif
+	return true;
 }
 
 /*

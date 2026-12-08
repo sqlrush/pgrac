@@ -46,7 +46,7 @@
  * PGRAC MODIFICATIONS
  *   Modified by: SqlRush <sqlrush@gmail.com>
  *   Absorb queued shared SUBTRANS writes before forgetting a deleted segment.
- *   Spec: spec-3.5-subtrans-cross-node-visibility.md
+ *   spec-3.5-subtrans-cross-node-visibility.md
  *
  *-------------------------------------------------------------------------
  */

@@ -89,6 +89,7 @@
 #include "access/xlogreader.h"
 #include "catalog/storage_xlog.h"
 #include "cluster_control_root_private.h"
+#include "cluster/cluster_clean_leave.h"
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_pi_write.h"
 #include "cluster/cluster_scn.h"
@@ -827,7 +828,7 @@ cluster_wal_retained_cut_after_checkpoint_v1(void)
 	TimestampTz started, censused;
 
 	if (!AmCheckpointerProcess() || !cluster_enabled || !cluster_shared_config
-		|| ShutdownRequestPending || CritSectionCount != 0
+		|| ShutdownRequestPending || cluster_normal_stop_requested() || CritSectionCount != 0
 		|| !cluster_wal_thread_current_v2_ref(&self))
 		return;
 	started = GetCurrentTimestamp();

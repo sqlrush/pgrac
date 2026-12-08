@@ -28,6 +28,7 @@ static TimestampTz next_probe;
 /* A successful signal means notification, never process application. */
 static ClusterSharedConfigRef notified_ref;
 static bool notified;
+static bool storage_contract_unverified_logged;
 /* Static solely for ERROR cleanup of an owned returned image. It is not an
  * extra configuration authority, and is empty between successful ticks. */
 static ClusterSharedConfigImage selected_image;
@@ -42,6 +43,7 @@ cluster_shared_config_delivery_lmon_cancel(void)
 	cluster_config_members_cancel();
 	selection_pending = false;
 	notified = false;
+	storage_contract_unverified_logged = false;
 	memset(&notified_ref, 0, sizeof(notified_ref));
 	next_probe = 0;
 }
@@ -66,10 +68,23 @@ delivery_attempt(const ClusterSharedConfigProcess *actual, TimestampTz now)
 		next_probe = now + INT64CONST(1000000);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY
 		&& result != CLUSTER_CONTROL_ROOT_OK_PRIMARY_DEGRADED) {
+		if (result == CLUSTER_CONTROL_ROOT_STORAGE_CONTRACT_UNVERIFIED
+			&& !storage_contract_unverified_logged) {
+			storage_contract_unverified_logged = true;
+			ereport(LOG,
+					(errmsg("cluster shared configuration delivery deferred: shared storage "
+							"cross-node rename contract is not verified"),
+					 errdetail("PGRAC_FAMILY=SHARED_CONFIG_DELIVERY "
+							   "PGRAC_REASON=STORAGE_CONTRACT_UNVERIFIED node=%d",
+							   cluster_node_id),
+					 errhint("Inspect earlier \"cluster cf phase-2\" WARNING logs and startup "
+							 "SQLSTATE 58R18 errors to resolve shared storage verification.")));
+		}
 		if (!selection_pending)
 			cluster_config_members_cancel();
 		return;
 	}
+	storage_contract_unverified_logged = false;
 	if (!notified || memcmp(&notified_ref, &selected.ref, sizeof(notified_ref)) != 0) {
 		if (!cluster_shared_config_delivery_publish(&selected.ref, &selected_image)) {
 			cluster_config_members_cancel();

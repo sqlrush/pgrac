@@ -854,11 +854,167 @@ UT_TEST(test_u13_accept_and_observe_wraps_correctly)
 	test_current_scn = 0;
 }
 
+/* ============================================================
+ * U22: cluster_ic_envelope_verify_two_part (scattered payload
+ *      verification for RDMA direct-land sidecar + page).
+ * ============================================================ */
+
+UT_TEST(test_u22_verify_two_part_matches_contiguous_crc)
+{
+	uint8 combined[48 + 8192];
+	ClusterICEnvelope env;
+	bool crc_failed = true;
+	size_t i;
+
+	for (i = 0; i < sizeof(combined); i++)
+		combined[i] = (uint8)((i * 31 + 7) & 0xFF);
+
+	test_current_epoch = 4;
+	test_current_scn = (SCN)123;
+	UT_ASSERT(cluster_ic_envelope_build(&env, PGRAC_IC_MSG_GCS_BLOCK_REPLY, TEST_PEER_NODE_ID,
+										TEST_SELF_NODE_ID, combined, (uint32)sizeof(combined)));
+
+	UT_ASSERT(cluster_ic_envelope_verify_two_part(&env, combined, 48, combined + 48, 8192,
+												  TEST_SELF_NODE_ID, TEST_PEER_NODE_ID, &crc_failed)
+			  == CLUSTER_IC_ENVELOPE_OK);
+	UT_ASSERT(!crc_failed);
+
+	test_current_epoch = 0;
+	test_current_scn = 0;
+}
+
+UT_TEST(test_u22_verify_two_part_distinguishes_crc_vs_header_failure)
+{
+	uint8 part1[48];
+	uint8 part2[64];
+	uint8 combined[sizeof(part1) + sizeof(part2)];
+	ClusterICEnvelope env;
+	bool crc_failed = false;
+
+	memset(part1, 0x11, sizeof(part1));
+	memset(part2, 0x22, sizeof(part2));
+	memcpy(combined, part1, sizeof(part1));
+	memcpy(combined + sizeof(part1), part2, sizeof(part2));
+
+	test_current_epoch = 4;
+	UT_ASSERT(cluster_ic_envelope_build(&env, PGRAC_IC_MSG_GCS_BLOCK_REPLY, TEST_PEER_NODE_ID,
+										TEST_SELF_NODE_ID, combined, (uint32)sizeof(combined)));
+
+	/* Corrupted part2 sets out_crc_failed = true. */
+	part2[17] ^= 0x01;
+	UT_ASSERT(cluster_ic_envelope_verify_two_part(&env, part1, (uint32)sizeof(part1), part2,
+												  (uint32)sizeof(part2), TEST_SELF_NODE_ID,
+												  TEST_PEER_NODE_ID, &crc_failed)
+			  == CLUSTER_IC_ENVELOPE_PEER_FAILURE);
+	UT_ASSERT(crc_failed);
+	part2[17] ^= 0x01;
+
+	/* NULL part with non-zero length fails at Step 5 (out_crc_failed = false). */
+	crc_failed = true;
+	UT_ASSERT(cluster_ic_envelope_verify_two_part(&env, part1, (uint32)sizeof(part1), NULL,
+												  (uint32)sizeof(part2), TEST_SELF_NODE_ID,
+												  TEST_PEER_NODE_ID, &crc_failed)
+			  == CLUSTER_IC_ENVELOPE_PEER_FAILURE);
+	UT_ASSERT(!crc_failed);
+
+	/* Length sum overflow fails at Step 5 (out_crc_failed = false). */
+	crc_failed = true;
+	UT_ASSERT(cluster_ic_envelope_verify_two_part(&env, part1, 0xFFFFFFFFU, part2, 1,
+												  TEST_SELF_NODE_ID, TEST_PEER_NODE_ID, &crc_failed)
+			  == CLUSTER_IC_ENVELOPE_PEER_FAILURE);
+	UT_ASSERT(!crc_failed);
+
+	/* Peer identity mismatch fails at Step 3 (out_crc_failed = false). */
+	crc_failed = true;
+	UT_ASSERT(cluster_ic_envelope_verify_two_part(&env, part1, (uint32)sizeof(part1), part2,
+												  (uint32)sizeof(part2), TEST_SELF_NODE_ID,
+												  TEST_PEER_NODE_ID + 1, &crc_failed)
+			  == CLUSTER_IC_ENVELOPE_PEER_FAILURE);
+	UT_ASSERT(!crc_failed);
+
+	test_current_epoch = 0;
+}
+
+UT_TEST(test_u22_verify_two_part_rejects_stale_and_hostile_epoch)
+{
+	uint8 part1[16];
+	uint8 part2[32];
+	uint8 combined[sizeof(part1) + sizeof(part2)];
+	ClusterICEnvelope env;
+	bool crc_failed = true;
+
+	memset(part1, 0x33, sizeof(part1));
+	memset(part2, 0x44, sizeof(part2));
+	memcpy(combined, part1, sizeof(part1));
+	memcpy(combined + sizeof(part1), part2, sizeof(part2));
+
+	test_current_epoch = 5;
+	UT_ASSERT(cluster_ic_envelope_build(&env, PGRAC_IC_MSG_GCS_BLOCK_REPLY, TEST_PEER_NODE_ID,
+										TEST_SELF_NODE_ID, combined, (uint32)sizeof(combined)));
+
+	/* Stale epoch -> DROP_NO_CLOSE, out_crc_failed = false. */
+	test_current_epoch = 6;
+	test_bump_stale_epoch_count = 0;
+	UT_ASSERT(cluster_ic_envelope_verify_two_part(&env, part1, (uint32)sizeof(part1), part2,
+												  (uint32)sizeof(part2), TEST_SELF_NODE_ID,
+												  TEST_PEER_NODE_ID, &crc_failed)
+			  == CLUSTER_IC_ENVELOPE_DROP_NO_CLOSE);
+	UT_ASSERT(!crc_failed);
+	UT_ASSERT_EQ(test_bump_stale_epoch_count, 1);
+
+	/* Hostile epoch jump > MAX_JUMP -> DROP_NO_CLOSE, my_epoch unchanged. */
+	test_current_epoch = 6 + CLUSTER_EPOCH_OBSERVE_MAX_JUMP + 1;
+	UT_ASSERT(cluster_ic_envelope_build(&env, PGRAC_IC_MSG_GCS_BLOCK_REPLY, TEST_PEER_NODE_ID,
+										TEST_SELF_NODE_ID, combined, (uint32)sizeof(combined)));
+	test_current_epoch = 6;
+	test_bump_unreasonable_epoch_jump_count = 0;
+	crc_failed = true;
+	UT_ASSERT(cluster_ic_envelope_verify_two_part(&env, part1, (uint32)sizeof(part1), part2,
+												  (uint32)sizeof(part2), TEST_SELF_NODE_ID,
+												  TEST_PEER_NODE_ID, &crc_failed)
+			  == CLUSTER_IC_ENVELOPE_DROP_NO_CLOSE);
+	UT_ASSERT(!crc_failed);
+	UT_ASSERT_EQ(test_bump_unreasonable_epoch_jump_count, 1);
+	UT_ASSERT_EQ((int)test_current_epoch, 6);
+
+	test_current_epoch = 0;
+}
+
+UT_TEST(test_u22_verify_two_part_observes_bounded_forward_epoch)
+{
+	uint8 part1[16];
+	uint8 part2[32];
+	uint8 combined[sizeof(part1) + sizeof(part2)];
+	ClusterICEnvelope env;
+	bool crc_failed = true;
+
+	memset(part1, 0x55, sizeof(part1));
+	memset(part2, 0x66, sizeof(part2));
+	memcpy(combined, part1, sizeof(part1));
+	memcpy(combined + sizeof(part1), part2, sizeof(part2));
+
+	test_current_epoch = 8;
+	UT_ASSERT(cluster_ic_envelope_build(&env, PGRAC_IC_MSG_GCS_BLOCK_REPLY, TEST_PEER_NODE_ID,
+										TEST_SELF_NODE_ID, combined, (uint32)sizeof(combined)));
+
+	test_current_epoch = 6;
+	test_bump_epoch_observe_advance_count = 0;
+	UT_ASSERT(cluster_ic_envelope_verify_two_part(&env, part1, (uint32)sizeof(part1), part2,
+												  (uint32)sizeof(part2), TEST_SELF_NODE_ID,
+												  TEST_PEER_NODE_ID, &crc_failed)
+			  == CLUSTER_IC_ENVELOPE_OK);
+	UT_ASSERT(!crc_failed);
+	UT_ASSERT_EQ((int)test_current_epoch, 8);
+	UT_ASSERT_EQ(test_bump_epoch_observe_advance_count, 1);
+
+	test_current_epoch = 0;
+}
+
 
 int
 main(void)
 {
-	UT_PLAN(34);
+	UT_PLAN(38);
 
 	/* U1 ABI lock (8 sub-tests) */
 	UT_RUN(test_u1_abi_sizeof_36);
@@ -909,6 +1065,12 @@ main(void)
 	UT_RUN(test_u11_verify_does_not_observe_scn);
 	UT_RUN(test_u12_observe_scn_advances_then_bumps);
 	UT_RUN(test_u13_accept_and_observe_wraps_correctly);
+
+	/* U22 two-part scattered payload verify */
+	UT_RUN(test_u22_verify_two_part_matches_contiguous_crc);
+	UT_RUN(test_u22_verify_two_part_distinguishes_crc_vs_header_failure);
+	UT_RUN(test_u22_verify_two_part_rejects_stale_and_hostile_epoch);
+	UT_RUN(test_u22_verify_two_part_observes_bounded_forward_epoch);
 
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;

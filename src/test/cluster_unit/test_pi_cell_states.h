@@ -1,23 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_pi_cell_states.h
- *	  Define the past-image states used by handoff tests.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_pi_cell_states.h
- *
- * NOTES
- *	  Shared input cuts; each executable exercises its own production
- *	  owner.
- *
- *-------------------------------------------------------------------------
- */
+/* Shared input cuts; each executable exercises its own production owner. */
 #ifndef TEST_PI_CELL_STATES_H
 #define TEST_PI_CELL_STATES_H
 enum PiCell {

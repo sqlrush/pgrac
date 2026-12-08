@@ -1,23 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_heap_handoff_wal.c
- *	  Test heap WAL assembly across handoff.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_heap_handoff_wal.c
- *
- * NOTES
- *	  Drive ordinary heap changes through the native WAL assembler and
- *	  decoder.
- *
- *-------------------------------------------------------------------------
- */
+/* Drive ordinary heap changes through the native WAL assembler and decoder. */
 int heap_registration_tests_main(void);
 #define TEST_ASSEMBLED_WAL
 #define main heap_registration_tests_main

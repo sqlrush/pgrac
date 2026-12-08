@@ -2506,6 +2506,124 @@ cluster_reconfig_bootstrap_proof_node(int32 node_id, uint64 *out_incarnation)
 	return false;
 }
 
+/*
+ * cluster_reconfig_format_cold_formation_missing_peers -- format declared
+ * members absent from the cold-formation fresh-alive view using the exact same
+ * ReconfigShmem declared/fresh view as cluster_reconfig_cold_formation_window().
+ *
+ * Returns:
+ *   >0 : number of missing declared peers formatted into buf as "[node0,node2]"
+ *    0 : all declared peers are present in the stable fresh-alive view ("[]")
+ *   -1 : view unavailable (ReconfigShmem == NULL, no completed QVOTEC bootstrap
+ *        publication yet, unstable seqlock, or declared == 0); buf = "unknown"
+ */
+int
+cluster_reconfig_format_cold_formation_missing_peers(char *buf, size_t buflen, int *declared_out,
+													 int *fresh_out)
+{
+	int attempt;
+
+	if (declared_out != NULL)
+		*declared_out = 0;
+	if (fresh_out != NULL)
+		*fresh_out = 0;
+	if (buf != NULL && buflen > 0)
+		snprintf(buf, buflen, "unknown");
+
+	if (ReconfigShmem == NULL)
+		return -1;
+
+	for (attempt = 0; attempt < 8; attempt++) {
+		uint64 seq_before;
+		uint64 seq_after;
+		int declared = 0;
+		int fresh_count = 0;
+		int missing_count = 0;
+		int missing_ids[CLUSTER_MAX_NODES];
+		int i;
+
+		seq_before = pg_atomic_read_u64(&ReconfigShmem->observed_bootstrap_seq);
+		if (seq_before == 0)
+			return -1; /* no completed QVOTEC bootstrap publish yet */
+		if ((seq_before & UINT64_C(1)) != 0)
+			continue; /* publisher in progress: retry */
+
+		pg_read_barrier();
+		for (i = 0; i < CLUSTER_MAX_NODES; i++) {
+			uint64 gen;
+			bool fresh;
+
+			if (cluster_conf_lookup_node(i) == NULL)
+				continue;
+			declared++;
+			if (i == cluster_node_id) {
+				fresh_count++;
+				continue;
+			}
+			gen = pg_atomic_read_u64(&ReconfigShmem->observed_generation[i]);
+			fresh = pg_atomic_read_u64(&ReconfigShmem->observed_fresh_alive[i]) != 0;
+			if (fresh && gen > 0)
+				fresh_count++;
+			else
+				missing_ids[missing_count++] = i;
+		}
+		pg_read_barrier();
+
+		seq_after = pg_atomic_read_u64(&ReconfigShmem->observed_bootstrap_seq);
+		if (seq_after != seq_before)
+			continue; /* publisher crossed: retry */
+		if (declared == 0)
+			return -1;
+
+		if (declared_out != NULL)
+			*declared_out = declared;
+		if (fresh_out != NULL)
+			*fresh_out = fresh_count;
+
+		if (buf != NULL && buflen > 0) {
+			if (missing_count == 0) {
+				snprintf(buf, buflen, "[]");
+			} else if (buflen < 4) {
+				buf[0] = '\0';
+			} else {
+				size_t pos = 0;
+				bool truncated = false;
+
+				buf[pos++] = '[';
+				for (i = 0; i < missing_count; i++) {
+					char item[32];
+					int item_len;
+					size_t reserve = (i + 1 < missing_count) ? 6 : 2; /* room for ",...]" or "]" */
+
+					item_len = snprintf(item, sizeof(item), "%snode%d", i == 0 ? "" : ",",
+										missing_ids[i]);
+					if (item_len < 0 || pos + (size_t)item_len + reserve > buflen) {
+						truncated = true;
+						break;
+					}
+					memcpy(buf + pos, item, (size_t)item_len);
+					pos += (size_t)item_len;
+				}
+				if (truncated) {
+					const char *ellipsis = (pos > 1) ? ",..." : "...";
+					size_t elen = strlen(ellipsis);
+
+					if (pos + elen + 2 <= buflen) {
+						memcpy(buf + pos, ellipsis, elen);
+						pos += elen;
+					}
+				}
+				if (pos + 1 < buflen)
+					buf[pos++] = ']';
+				buf[pos] = '\0';
+			}
+		}
+		return missing_count;
+	}
+
+	return -1;
+}
+
 
 /* ============================================================
  * spec-5.13 D3 (CL-I13) — clean-departed bitmap record / clear / query.
@@ -10769,6 +10887,19 @@ cluster_reconfig_bootstrap_proof_node(int32 node_id pg_attribute_unused(),
 									  uint64 *out_incarnation pg_attribute_unused())
 {
 	return false;
+}
+
+int
+cluster_reconfig_format_cold_formation_missing_peers(char *buf, size_t buflen, int *declared_out,
+													 int *fresh_out)
+{
+	if (declared_out != NULL)
+		*declared_out = 0;
+	if (fresh_out != NULL)
+		*fresh_out = 0;
+	if (buf != NULL && buflen > 0)
+		snprintf(buf, buflen, "unknown");
+	return -1;
 }
 
 ClusterJoinMarkerSubmitResult

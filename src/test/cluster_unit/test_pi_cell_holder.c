@@ -1,24 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_pi_cell_holder.c
- *	  Test revocation at a shared past-image holder.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_pi_cell_holder.c
- *
- * NOTES
- *	  Non-source SHARE holder ordered to revoke by a remote X requester.
- *	  The peer's authenticated frame and the native snapshot are fixture
- *	  inputs.
- *
- *-------------------------------------------------------------------------
- */
+/* Non-source SHARE holder ordered to revoke by a remote X requester.
+ * The peer's authenticated frame and the native snapshot are fixture inputs. */
 #define cluster_gcs_block_compute_checksum g2_original_checksum
 #include "test_pi_cell_holder_fixture.inc"
 #undef cluster_gcs_block_compute_checksum

@@ -1,24 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_resident_preserved.h
- *	  Exercise preservation of resident buffer images.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_resident_preserved.h
- *
- * NOTES
- *	  Exercise retained resident images through the original preservation
- *	  and pre-request entries. Fixtures publish the PI or settle the
- *	  original pair.
- *
- *-------------------------------------------------------------------------
- */
+/* Exercise retained resident images through the original preservation and
+ * pre-request entries. Fixtures publish the PI or settle the original pair. */
 #include "port/pg_crc32c.h"
 
 typedef struct ResidentCell {

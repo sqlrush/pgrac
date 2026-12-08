@@ -1,23 +1,4 @@
 #!/usr/bin/env perl
-#-------------------------------------------------------------------------
-#
-# 483_pi_installed_requester_recovery.pl
-#	  Test requester recovery after installing a past image.
-#
-# Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
-# Portions Copyright (c) 1994, Regents of the University of California
-# Portions Copyright (c) 2026, pgrac contributors
-#
-# Author: SqlRush <sqlrush@gmail.com>
-#
-# IDENTIFICATION
-#	  src/test/cluster_tap/t/483_pi_installed_requester_recovery.pl
-#
-# NOTES
-#	  The ledger distinguishes committed requester changes from
-#	  interrupted writes.
-#
-#-------------------------------------------------------------------------
 use strict;
 use warnings;
 use FindBin;

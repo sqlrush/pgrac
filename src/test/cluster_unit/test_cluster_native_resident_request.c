@@ -1,24 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_native_resident_request.c
- *	  Test native requests against resident buffers.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_native_resident_request.c
- *
- * NOTES
- *	  Resident N/CURRENT and N/PI read request responsibility. Actual
- *	  native, PCM, wire and LMS bodies; authenticated peers and interrupts
- *	  are leaves.
- *
- *-------------------------------------------------------------------------
- */
+/* Resident N/CURRENT and N/PI read request responsibility. Actual native,
+ * PCM, wire and LMS bodies; authenticated peers and interrupts are leaves. */
 #define PCM_FORKED_WAIT_TEST
 #define NATIVE_RESIDENT_REQUEST_COMPOSITION
 #include "test_cluster_native_first_fill_fixture.inc"

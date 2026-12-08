@@ -1,24 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_native_resident_lock.c
- *	  Test locking of a resident native buffer.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_native_resident_lock.c
- *
- * NOTES
- *	  Ordinary resident SHARE: retain actual native reservation,
- *	  requester, installation and cleanup bodies. Peers, process and OS
- *	  events are leaves.
- *
- *-------------------------------------------------------------------------
- */
+/* Ordinary resident SHARE: retain actual native reservation, requester,
+ * installation and cleanup bodies. Peers, process and OS events are leaves. */
 #ifndef NATIVE_RESIDENT_LOCK_REUSE_FIXTURE
 #include "test_cluster_native_resident_fill_fixture.inc"
 #endif

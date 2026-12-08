@@ -57,9 +57,50 @@
 
 #include "c.h"
 #include "access/transam.h"			  /* TransactionId */
+#include "access/xlogdefs.h"		  /* XLogRecPtr */
 #include "cluster/cluster_itl_slot.h" /* ClusterItlSlotData */
 #include "cluster/cluster_scn.h"	  /* SCN */
 #include "storage/buf.h"			  /* Buffer */
+
+#define CLUSTER_PAGE_CLEANOUT_BATCH_MAX 256
+
+typedef struct ClusterPageCleanoutItem {
+	TransactionId xid;
+	SCN proof_scn;
+	uint8 slot_idx;
+	bool cross_slot_ok;
+	bool stamp_slot;
+} ClusterPageCleanoutItem;
+
+typedef struct ClusterPageCleanoutBatch {
+	Buffer buffer;
+	XLogRecPtr expected_lsn;
+	SCN expected_block_scn;
+	SCN snapshot_read_scn;
+	uint16 count;
+	bool active;
+	bool overflowed;
+	ClusterPageCleanoutItem items[CLUSTER_PAGE_CLEANOUT_BATCH_MAX];
+} ClusterPageCleanoutBatch;
+
+/*
+ * Page-scan batch collector for opportunistic reader cleanout.
+ *
+ * Collected while heapgetpage holds SHARE lock on a 400B ITL heap page, then
+ * applied once after unlocking SHARE via non-blocking ConditionalLockBuffer()
+ * (no PCM X acquisition when the local buffer only holds PCM_STATE_S).
+ *
+ * Spec: spec-3.4c-delayed-cleanout-d5b-commit-scn-yellow-perf-hardening.md
+ */
+extern void cluster_itl_cleanout_batch_begin(Buffer buf, XLogRecPtr page_lsn, SCN block_scn,
+											 SCN snapshot_read_scn);
+extern bool cluster_itl_cleanout_batch_active_for(Buffer buf, SCN snapshot_read_scn);
+extern void cluster_itl_cleanout_batch_note(Buffer buf, TransactionId xid, SCN proof_scn,
+											uint8 slot_idx, bool cross_slot_ok, bool stamp_slot);
+extern bool cluster_itl_cleanout_batch_end(ClusterPageCleanoutBatch *out);
+extern void cluster_itl_cleanout_batch_reset(void);
+extern bool cluster_itl_cleanout_reader_batch_try(Buffer buf,
+												  const ClusterPageCleanoutBatch *batch);
 
 
 /*

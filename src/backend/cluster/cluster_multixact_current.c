@@ -421,7 +421,7 @@ cluster_multixact_current_plan_heap_header(const void *base_header, Size header_
 	switch (plan->kind) {
 	case CMX_HEAP_PUBLISH_DELETE:
 		header->t_infomask &= ~(HEAP_XMAX_BITS | HEAP_MOVED);
-		header->t_infomask2 &= ~HEAP_KEYS_UPDATED;
+		header->t_infomask2 &= ~(HEAP_KEYS_UPDATED | HEAP_CLUSTER_XMAX_CLEANED);
 		header->t_infomask |= plan->infomask;
 		header->t_infomask2 |= plan->infomask2;
 		HeapTupleHeaderClearHotUpdated(header);
@@ -440,7 +440,7 @@ cluster_multixact_current_plan_heap_header(const void *base_header, Size header_
 		else
 			HeapTupleHeaderClearHotUpdated(header);
 		header->t_infomask &= ~(HEAP_XMAX_BITS | HEAP_MOVED);
-		header->t_infomask2 &= ~HEAP_KEYS_UPDATED;
+		header->t_infomask2 &= ~(HEAP_KEYS_UPDATED | HEAP_CLUSTER_XMAX_CLEANED);
 		header->t_infomask |= plan->infomask;
 		header->t_infomask2 |= plan->infomask2;
 		HeapTupleHeaderSetXmax(header, plan->multixact_id);
@@ -470,7 +470,7 @@ cluster_multixact_current_plan_heap_header(const void *base_header, Size header_
 		if (plan->changing_partition || plan->hot_update)
 			return false;
 		header->t_infomask &= ~(HEAP_XMAX_BITS | HEAP_MOVED);
-		header->t_infomask2 &= ~HEAP_KEYS_UPDATED;
+		header->t_infomask2 &= ~(HEAP_KEYS_UPDATED | HEAP_CLUSTER_XMAX_CLEANED);
 		HeapTupleHeaderClearHotUpdated(header);
 		HeapTupleHeaderSetXmax(header, plan->multixact_id);
 		header->t_infomask |= plan->infomask;
@@ -483,7 +483,7 @@ cluster_multixact_current_plan_heap_header(const void *base_header, Size header_
 		if (plan->changing_partition || plan->hot_update || plan->command_is_combo)
 			return false;
 		header->t_infomask &= ~HEAP_XMAX_BITS;
-		header->t_infomask2 &= ~HEAP_KEYS_UPDATED;
+		header->t_infomask2 &= ~(HEAP_KEYS_UPDATED | HEAP_CLUSTER_XMAX_CLEANED);
 		header->t_infomask |= plan->infomask;
 		header->t_infomask2 |= plan->infomask2;
 		if (HEAP_XMAX_IS_LOCKED_ONLY(plan->infomask)) {

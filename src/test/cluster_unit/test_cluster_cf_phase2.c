@@ -27,6 +27,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -37,10 +38,12 @@
 #include "cluster/cluster_cf_phase2.h"
 #include "cluster/cluster_conf.h"
 #include "cluster/cluster_cf_storage.h"
+#include "cluster/cluster_inject.h"
 #include "datatype/timestamp.h"
 #include "port/pg_crc32c.h"
 #include "storage/fd.h"
 #include "utils/elog.h"
+#include "utils/timestamp.h"
 
 #undef printf
 #undef fprintf
@@ -57,15 +60,56 @@
 
 UT_DEFINE_GLOBALS();
 
-/* ---- globals phase2.o references (verify_or_fail path; not exercised here) ---- */
+/* ---- globals phase2.o references ---- */
 int cluster_node_id = 0;
 bool cluster_enabled = false;
 char *cluster_shared_data_dir = NULL;
 bool cluster_controlfile_shared_authority = false;
 int cluster_cf_enqueue_timeout_ms = 30000;
+int cluster_cssd_heartbeat_interval_ms = 1000;
 volatile sig_atomic_t InterruptPending = 0;
 int pg_dir_create_mode = 0700;
 int MyAuxProcType = 0; /* RF-ROOT P6: phase2.o samples it */
+#ifdef ENABLE_INJECTION
+int cluster_injection_armed_count = 0;
+bool
+cluster_injection_is_armed(const char *name pg_attribute_unused())
+{
+	return false;
+}
+#endif
+
+static int stub_err_level = 0;
+static int stub_warning_count = 0;
+static int stub_log_count = 0;
+static char stub_last_errmsg[512];
+static char stub_last_errdetail[512];
+static char stub_last_errhint[512];
+static TimestampTz stub_now_us = 1;
+static int64 stub_sleep_step_us = 0;
+static int64 stub_slept_total_us = 0;
+static int stub_contract_updates = 0;
+static ClusterCfContractState stub_last_contract_state = CLUSTER_CF_CONTRACT_UNVERIFIED;
+static bool stub_random_ok = true;
+static uint8 stub_random_fill = 0x5a;
+
+static void
+reset_verify_stubs(void)
+{
+	stub_err_level = 0;
+	stub_warning_count = 0;
+	stub_log_count = 0;
+	stub_last_errmsg[0] = '\0';
+	stub_last_errdetail[0] = '\0';
+	stub_last_errhint[0] = '\0';
+	stub_now_us = 1000000;
+	stub_sleep_step_us = 0;
+	stub_slept_total_us = 0;
+	stub_contract_updates = 0;
+	stub_last_contract_state = CLUSTER_CF_CONTRACT_UNVERIFIED;
+	stub_random_ok = true;
+	stub_random_fill = 0x5a;
+}
 
 /* ---- Assert + ereport + fd.c stubs (same pattern as the storage test) ---- */
 void
@@ -78,9 +122,18 @@ ExceptionalCondition(const char *conditionName, const char *fileName, int lineNu
 bool
 errstart(int elevel, const char *domain pg_attribute_unused())
 {
+	stub_err_level = elevel;
 	if (elevel >= ERROR) {
 		printf("# unexpected ereport(elevel=%d) -- aborting\n", elevel);
 		abort();
+	}
+	if (elevel == WARNING) {
+		stub_warning_count++;
+		return true;
+	}
+	if (elevel == LOG) {
+		stub_log_count++;
+		return true;
 	}
 	return false;
 }
@@ -105,28 +158,58 @@ errcode_for_file_access(void)
 	return 0;
 }
 int
-errmsg(const char *fmt pg_attribute_unused(), ...)
+errmsg(const char *fmt, ...)
 {
+	va_list args;
+
+	va_start(args, fmt);
+	vsnprintf(stub_last_errmsg, sizeof(stub_last_errmsg), fmt, args);
+	va_end(args);
 	return 0;
 }
 int
-errmsg_internal(const char *fmt pg_attribute_unused(), ...)
+errmsg_internal(const char *fmt, ...)
 {
+	va_list args;
+
+	va_start(args, fmt);
+	vsnprintf(stub_last_errmsg, sizeof(stub_last_errmsg), fmt, args);
+	va_end(args);
 	return 0;
 }
 int
-errdetail(const char *fmt pg_attribute_unused(), ...)
+errdetail(const char *fmt, ...)
 {
+	va_list args;
+
+	va_start(args, fmt);
+	vsnprintf(stub_last_errdetail, sizeof(stub_last_errdetail), fmt, args);
+	va_end(args);
 	return 0;
 }
 int
-errhint(const char *fmt pg_attribute_unused(), ...)
+errhint(const char *fmt, ...)
 {
+	va_list args;
+
+	va_start(args, fmt);
+	vsnprintf(stub_last_errhint, sizeof(stub_last_errhint), fmt, args);
+	va_end(args);
 	return 0;
 }
+extern void ProcessInterrupts(void);
+
 void
 ProcessInterrupts(void)
 {}
+void
+pg_usleep(long microsec)
+{
+	int64 step = stub_sleep_step_us > 0 ? stub_sleep_step_us : (int64)microsec;
+
+	stub_now_us += step;
+	stub_slept_total_us += step;
+}
 
 int
 OpenTransientFile(const char *fileName, int fileFlags)
@@ -169,20 +252,19 @@ durable_rename(const char *o, const char *n, int e pg_attribute_unused())
 	return rename(o, n) == 0 ? 0 : -1;
 }
 
-/* GetCurrentTimestamp stub: a fixed value so the rendezvous deadline math is
- * deterministic (timeout_ms=0 -> deadline == now -> immediate timeout). */
+/* GetCurrentTimestamp stub: deterministic virtual clock driven by pg_usleep. */
 TimestampTz
 GetCurrentTimestamp(void)
 {
-	return 1;
+	return stub_now_us;
 }
 
-/* contract update_state/load: not reached by these tests (only verify_or_fail
- * uses them); stub to satisfy the link without pulling in cluster_cf_storage.o. */
+/* contract update_state/load stubs for verify_or_fail unit coverage. */
 bool
-cluster_cf_contract_update_state(const char *p pg_attribute_unused(),
-								 ClusterCfContractState s pg_attribute_unused())
+cluster_cf_contract_update_state(const char *p pg_attribute_unused(), ClusterCfContractState s)
 {
+	stub_contract_updates++;
+	stub_last_contract_state = s;
 	return true;
 }
 ClusterCfContractState
@@ -214,7 +296,9 @@ cluster_conf_node_count(void)
 bool
 pg_strong_random(void *buf, size_t len)
 {
-	memset(buf, 0x5a, len);
+	if (!stub_random_ok)
+		return false;
+	memset(buf, stub_random_fill, len);
 	return true;
 }
 
@@ -601,10 +685,129 @@ UT_TEST(test_respond_tick)
 	cluster_controlfile_shared_authority = true;
 }
 
+UT_TEST(test_rendezvous_timeout_formula_decoupled_from_cf_enqueue)
+{
+	const int cf_values[] = { 0, 1000, 30000, 600000 };
+	size_t i;
+
+	for (i = 0; i < lengthof(cf_values); i++) {
+		cluster_cf_enqueue_timeout_ms = cf_values[i];
+		UT_ASSERT_EQ(cluster_cf_phase2_rendezvous_timeout_ms(-100), 30000);
+		UT_ASSERT_EQ(cluster_cf_phase2_rendezvous_timeout_ms(0), 30000);
+		UT_ASSERT_EQ(cluster_cf_phase2_rendezvous_timeout_ms(100), 30000);
+		UT_ASSERT_EQ(cluster_cf_phase2_rendezvous_timeout_ms(500), 30000);
+		UT_ASSERT_EQ(cluster_cf_phase2_rendezvous_timeout_ms(1000), 30000);
+		UT_ASSERT_EQ(cluster_cf_phase2_rendezvous_timeout_ms(2000), 30000);
+		UT_ASSERT_EQ(cluster_cf_phase2_rendezvous_timeout_ms(5000), 30000);
+		UT_ASSERT_EQ(cluster_cf_phase2_rendezvous_timeout_ms(10000), 30000);
+		UT_ASSERT_EQ(cluster_cf_phase2_rendezvous_timeout_ms(15000), 45000);
+		UT_ASSERT_EQ(cluster_cf_phase2_rendezvous_timeout_ms(20000), 60000);
+		UT_ASSERT_EQ(cluster_cf_phase2_rendezvous_timeout_ms(INT_MAX), INT_MAX);
+	}
+	cluster_cf_enqueue_timeout_ms = 30000;
+}
+
+UT_TEST(test_verify_or_fail_timeout_warns_and_uses_heartbeat_bound)
+{
+	make_shared_root();
+	reset_verify_stubs();
+	configure_nodes(4);
+	cluster_node_id = 0;
+	cluster_enabled = true;
+	cluster_controlfile_shared_authority = true;
+	cluster_shared_data_dir = shared_root;
+	cluster_cf_enqueue_timeout_ms = 1000;
+	cluster_cssd_heartbeat_interval_ms = 2000;
+	stub_sleep_step_us = 5000000; /* 5 s per virtual poll */
+
+	cluster_cf_phase2_verify_or_fail("/unused-pgdata");
+	UT_ASSERT(!cluster_cf_phase2_peer_verified());
+	UT_ASSERT_EQ(stub_contract_updates, 0);
+	UT_ASSERT_EQ(stub_warning_count, 1);
+	UT_ASSERT_EQ(stub_slept_total_us, INT64CONST(30000000));
+	UT_ASSERT(strstr(stub_last_errdetail, "PGRAC_FAMILY=CF_PHASE2") != NULL);
+	UT_ASSERT(strstr(stub_last_errdetail, "PGRAC_REASON=RENDEZVOUS_TIMEOUT") != NULL);
+	UT_ASSERT(strstr(stub_last_errdetail, "timeout_ms=30000") != NULL);
+	UT_ASSERT(stub_last_errhint[0] != '\0');
+
+	/* Scaled above the 30 s floor when heartbeat > 10000 ms. */
+	reset_verify_stubs();
+	cluster_cssd_heartbeat_interval_ms = 15000;
+	stub_sleep_step_us = 5000000;
+	cluster_cf_phase2_verify_or_fail("/unused-pgdata");
+	UT_ASSERT_EQ(stub_warning_count, 1);
+	UT_ASSERT_EQ(stub_slept_total_us, INT64CONST(45000000));
+	UT_ASSERT(strstr(stub_last_errdetail, "timeout_ms=45000") != NULL);
+	cluster_cssd_heartbeat_interval_ms = 1000;
+	cluster_cf_enqueue_timeout_ms = 30000;
+}
+
+UT_TEST(test_verify_or_fail_early_exits_warn_and_zero_nonce_guards)
+{
+	make_shared_root();
+	cluster_node_id = 0;
+	cluster_enabled = true;
+	cluster_controlfile_shared_authority = true;
+	cluster_shared_data_dir = shared_root;
+
+	/* No peer in lookup table despite node_count > 1 -> WARNING. */
+	reset_verify_stubs();
+	memset(stub_configured_nodes, 0, sizeof(stub_configured_nodes));
+	stub_configured_nodes[0] = true;
+	stub_node_count = 2;
+	cluster_cf_phase2_verify_or_fail("/unused-pgdata");
+	UT_ASSERT_EQ(stub_warning_count, 1);
+	UT_ASSERT(strstr(stub_last_errdetail, "PGRAC_REASON=NO_PEER_CONFIGURED") != NULL);
+
+	/* pg_strong_random failure -> WARNING. */
+	reset_verify_stubs();
+	configure_nodes(4);
+	stub_random_ok = false;
+	cluster_cf_phase2_verify_or_fail("/unused-pgdata");
+	UT_ASSERT_EQ(stub_warning_count, 1);
+	UT_ASSERT(strstr(stub_last_errdetail, "PGRAC_REASON=NONCE_UNAVAILABLE") != NULL);
+
+	/* All-zero random bytes defensively mapped to nonce=1 and succeeds when acked. */
+	reset_verify_stubs();
+	configure_nodes(4);
+	stub_random_fill = 0x00;
+	UT_ASSERT(cluster_cf_phase2_write_probe(shared_root, 0, 1));
+	UT_ASSERT(cluster_cf_phase2_write_ack(shared_root, 0, 1, 1));
+	cluster_cf_phase2_verify_or_fail("/unused-pgdata");
+	UT_ASSERT(cluster_cf_phase2_peer_verified());
+	UT_ASSERT_EQ(stub_warning_count, 0);
+	UT_ASSERT_EQ(stub_log_count, 1);
+	UT_ASSERT_EQ(stub_contract_updates, 1);
+	UT_ASSERT_EQ(stub_last_contract_state, CLUSTER_CF_CONTRACT_CROSSNODE_VERIFIED);
+}
+
+UT_TEST(test_verify_or_fail_success_logs_without_warning)
+{
+	uint64 expected_nonce;
+
+	make_shared_root();
+	reset_verify_stubs();
+	configure_nodes(4);
+	cluster_node_id = 0;
+	cluster_enabled = true;
+	cluster_controlfile_shared_authority = true;
+	cluster_shared_data_dir = shared_root;
+	memset(&expected_nonce, 0x5a, sizeof(expected_nonce));
+
+	UT_ASSERT(cluster_cf_phase2_write_probe(shared_root, 0, expected_nonce));
+	UT_ASSERT(cluster_cf_phase2_write_ack(shared_root, 0, 1, expected_nonce));
+	cluster_cf_phase2_verify_or_fail("/unused-pgdata");
+	UT_ASSERT(cluster_cf_phase2_peer_verified());
+	UT_ASSERT_EQ(stub_warning_count, 0);
+	UT_ASSERT_EQ(stub_log_count, 1);
+	UT_ASSERT_EQ(stub_contract_updates, 1);
+	UT_ASSERT_EQ(stub_last_contract_state, CLUSTER_CF_CONTRACT_CROSSNODE_VERIFIED);
+}
+
 int
 main(void)
 {
-	UT_PLAN(11);
+	UT_PLAN(15);
 	UT_RUN(test_probe_ack_roundtrip);
 	UT_RUN(test_four_responders_publish_distinct_exact_acks);
 	UT_RUN(test_nonselected_responder_cannot_complete_rendezvous);
@@ -616,6 +819,10 @@ main(void)
 	UT_RUN(test_rendezvous_success);
 	UT_RUN(test_rendezvous_timeout);
 	UT_RUN(test_respond_tick);
+	UT_RUN(test_rendezvous_timeout_formula_decoupled_from_cf_enqueue);
+	UT_RUN(test_verify_or_fail_timeout_warns_and_uses_heartbeat_bound);
+	UT_RUN(test_verify_or_fail_early_exits_warn_and_zero_nonce_guards);
+	UT_RUN(test_verify_or_fail_success_logs_without_warning);
 	UT_DONE();
 
 	return ut_failed_count == 0 ? 0 : 1;

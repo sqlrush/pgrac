@@ -55,14 +55,14 @@ $node->start;
 
 
 # ----------
-# L1: pg_cluster_state.pcm category has 312 keys in the measured R1 diagnostic surface.
+# L1: pg_cluster_state.pcm category has 314 keys in the current diagnostic surface.
 # activates the state-machine diagnostics.
 # ----------
 is($node->safe_psql(
 		'postgres',
 		q{SELECT count(*) FROM pg_cluster_state WHERE category='pcm'}),
-	'312',
-	'L1 pg_cluster_state.pcm category has 312 keys (measured R1 diagnostic surface)');
+	'314',
+	'L1 pg_cluster_state.pcm category has 314 keys (current diagnostic surface)');
 
 
 # ----------
@@ -162,8 +162,8 @@ is($node->safe_psql(
 is($node->safe_psql(
 			'postgres',
 			'SELECT count(*) FROM pg_stat_cluster_injections'),
-	   '187',
-	   'L6a pg_stat_cluster_injections has 187 entries (matches t/015 registry authority)');
+	   '195',
+	   'L6a pg_stat_cluster_injections has 195 entries (matches t/015 registry authority)');
 
 is($node->safe_psql(
 		'postgres',
@@ -189,8 +189,8 @@ is($node->safe_psql(
 is($node->safe_psql(
 		'postgres',
 		q{SELECT count(DISTINCT category) FROM pg_cluster_state}),
-   '70',
-   'L7b pg_cluster_state has 70 distinct categories (spec-2.29a adds reconfig marker telemetry; spec-6.15 adds xid_stripe; spec-6.2 adds smart_fusion; spec-6.12 adds xnode_lever; spec-6.14 adds catalog)');
+   '71',
+   'L7b pg_cluster_state has 71 distinct categories (including lifecycle)');
 
 
 # ----------
@@ -209,7 +209,7 @@ is($node->safe_psql(
 my $smoke_categories = $node->safe_psql(
 	'postgres',
 	q{SELECT count(DISTINCT category) FROM pg_cluster_state});
-is($smoke_categories, '70', 'L9 cluster_smoke surface integrates pcm + gcs + tt_status + tt_status_hint + tt_2pc + tt_recovery + undo_record + visibility + wal_thread + dl + hw + ir + ko + ts + smart_fusion + reconfig categories (70 categories; spec-2.29a adds reconfig marker telemetry; spec-6.15 adds xid_stripe; spec-6.14 adds catalog)');
+is($smoke_categories, '71', 'L9 cluster_smoke surface integrates all 71 pg_cluster_state categories (including lifecycle)');
 
 
 # ----------

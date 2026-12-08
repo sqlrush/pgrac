@@ -1853,7 +1853,7 @@ UT_TEST(test_ctrc_remote_current_mx_cleanout_consumes_exact_origin_proof)
 
 	UT_ASSERT_EQ(source_file_occurrences("src/backend/cluster/cluster_terminal_ref_census.c",
 										 "ctrc_cleaner_terminal_sample_exact("),
-				 3);
+				 4);
 	UT_ASSERT(source_file_contains("src/backend/cluster/cluster_terminal_ref_census.c",
 								   "cluster_ctrc_current_mx_terminal_proof_exact("));
 }
@@ -2560,9 +2560,9 @@ UT_TEST(test_ctrc_local_release_ack_range_digest_and_dependency_durability)
 UT_TEST(test_ctrc_nonempty_ack_uses_canonical_rows_and_durable_vector)
 {
 	static const uint8 expected_digest[32]
-		= { 0x27, 0x6a, 0x51, 0x38, 0x1d, 0x08, 0xab, 0x3d, 0x60, 0xc0, 0x54,
-			0x04, 0xb5, 0x14, 0x31, 0x24, 0x71, 0x02, 0x76, 0x1f, 0x41, 0x5a,
-			0xd3, 0xf5, 0xa3, 0xdf, 0xcd, 0xf5, 0x36, 0x7e, 0x58, 0xad };
+		= { 0x41, 0x6c, 0x68, 0x37, 0xd1, 0xd4, 0x36, 0x44, 0x2c, 0x99, 0x02,
+			0xbe, 0xef, 0x6f, 0x08, 0x7f, 0x34, 0x52, 0x4a, 0x3d, 0x5b, 0x06,
+			0xf6, 0x3a, 0x88, 0x5c, 0x37, 0x84, 0x01, 0x96, 0xd7, 0xbd };
 	ClusterCtrcParticipantEntry participant;
 	ClusterCtrcReceipt receipts[2];
 	ClusterCtrcDurability durability;
@@ -2633,6 +2633,14 @@ UT_TEST(test_ctrc_nonempty_ack_uses_canonical_rows_and_durable_vector)
 	UT_ASSERT_EQ(ack.required_lsn_vector[4], UINT64_C(400));
 	UT_ASSERT_EQ(memcmp(ack.row_digest_sha256, expected_digest, sizeof(expected_digest)), 0);
 	UT_ASSERT_NE(ack.crc32c, 0);
+
+	/* Flipping one bit of space_incarnation must change row_digest_sha256. */
+	receipts[1].target.space_incarnation[15] ^= 0x01;
+	UT_ASSERT_EQ(cluster_ctrc_participant_ack_from_snapshot(&participant, receipts,
+															lengthof(receipts), &durability, &ack),
+				 CLUSTER_CTRC_ACK_RELEASED);
+	UT_ASSERT_NE(memcmp(ack.row_digest_sha256, expected_digest, sizeof(expected_digest)), 0);
+	receipts[1].target.space_incarnation[15] ^= 0x01;
 
 	/* A CLEANED disposition can never hide an unfinalized target. */
 	receipts[1].target = test_pending_itl_target();
@@ -2877,13 +2885,16 @@ UT_TEST(test_ctrc_capacity_is_activation_sized_and_runtime_full_refuses_before_m
 				 CLUSTER_CTRC_CAPACITY_REFUSE_BEFORE_MUTATION);
 }
 
-UT_TEST(test_ctrc_participant_index_uses_participant_not_origin_node)
+UT_TEST(test_ctrc_participant_index_uses_origin_node_id)
 {
 	uint64 index = UINT64_MAX;
 
-	/* One origin row owns one independent participant row per node. */
+	/* On one participant node, distinct origins sharing the same origin_index
+	 * (segment_ordinal, slot_offset) map to distinct participant table rows. */
 	UT_ASSERT(cluster_ctrc_participant_index_compute(7, 32, 128, 0, &index));
 	UT_ASSERT_EQ(index, UINT64_C(28));
+	UT_ASSERT(cluster_ctrc_participant_index_compute(7, 32, 128, 2, &index));
+	UT_ASSERT_EQ(index, UINT64_C(30));
 	UT_ASSERT(cluster_ctrc_participant_index_compute(7, 32, 128, 3, &index));
 	UT_ASSERT_EQ(index, UINT64_C(31));
 
@@ -3237,6 +3248,8 @@ UT_TEST(test_ctrc_observability_names_are_closed_and_total)
 		"observation_age_ms",
 		"receipt_prepare_refused_count",
 		"receipt_namespace_refused_count",
+		"receipt_drop_retired_count",
+		"receipt_drop_probe_invalid_count",
 	};
 	static const char *const reason_names[] = {
 		"NONE",			  "PREPARED_DRAIN",	 "RESOURCE_X",		   "PAGE_REVALIDATE",
@@ -3328,7 +3341,7 @@ main(void)
 		CTRC_TEST_ENTRY(test_ctrc_release_wal_codec_and_exact_redo_matrix),
 		CTRC_TEST_ENTRY(
 			test_ctrc_capacity_is_activation_sized_and_runtime_full_refuses_before_mutation),
-		CTRC_TEST_ENTRY(test_ctrc_participant_index_uses_participant_not_origin_node),
+		CTRC_TEST_ENTRY(test_ctrc_participant_index_uses_origin_node_id),
 		CTRC_TEST_ENTRY(test_ctrc_source_census_has_no_unclassified_reference_or_release_writer),
 		CTRC_TEST_ENTRY(test_ctrc_heap_reference_producer_census_is_closed),
 		CTRC_TEST_ENTRY(test_ctrc_current_mx_cardinality_census_allows_one_end_to_end),

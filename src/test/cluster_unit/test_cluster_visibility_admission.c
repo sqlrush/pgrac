@@ -1,24 +1,7 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_visibility_admission.c
- *	  Test cleanup during visibility admission.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_visibility_admission.c
- *
- * NOTES
- *	  Execute owned visibility error unwinding and the production debt
- *	  primitives. Admission policy, control roots, I/O and transport are
- *	  counted boundaries. These fixtures prove lifetime cleanup only; they
- *	  grant no native authority.
- *
- *-------------------------------------------------------------------------
+/*
+ * Execute owned visibility error unwinding and the production debt primitives.
+ * Admission policy, control roots, I/O and transport are counted boundaries.
+ * These fixtures prove lifetime cleanup only; they grant no native authority.
  */
 #include "postgres.h"
 #include "cluster/cluster_semantic_activation.h"

@@ -1,25 +1,6 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_resource_x_s_source.c
- *	  Test shared sources for exclusive acquisitions.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_resource_x_s_source.c
- *
- * NOTES
- *	  Real master publication, S-source pair producer, codec and send
- *	  owners. Native snapshot/page capture is an explicit caller seam;
- *	  these tests do not qualify a BufferDesc transition, source pin, or
- *	  complete H row.
- *
- *-------------------------------------------------------------------------
- */
+/* Real master publication, S-source pair producer, codec and send owners.
+ * Native snapshot/page capture is an explicit caller seam; these tests do
+ * not qualify a BufferDesc transition, source pin, or complete H row. */
 #include "test_cluster_resource_x_master_ack_fixture.inc"
 
 typedef struct SSourceFixture {

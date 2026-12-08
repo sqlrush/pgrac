@@ -1,25 +1,6 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_resource_x_source_ack.c
- *	  Test acknowledgement from the acquisition source.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_resource_x_source_ack.c
- *
- * NOTES
- *	  Actual original master, full-A publication and ACK consumer. Source
- *	  native completion and peer authentication are explicit input seams,
- *	  not claimed by the fixture. No requester/native/PI completion is
- *	  inferred here.
- *
- *-------------------------------------------------------------------------
- */
+/* Actual original master, full-A publication and ACK consumer. Source native
+ * completion and peer authentication are explicit input seams, not claimed
+ * by the fixture. No requester/native/PI completion is inferred here. */
 #include "test_cluster_resource_x_master_ack_fixture.inc"
 
 static void

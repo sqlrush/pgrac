@@ -1,25 +1,6 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_native_read_resume.c
- *	  Test resuming a native read after a handoff.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_native_read_resume.c
- *
- * NOTES
- *	  Recover the original execution after a failed local handoff
- *	  postcheck. Actual PCM/native/IO/DONE bodies run; admission and event
- *	  leaves are controlled. No test here qualifies a whole host
- *	  interleaving row.
- *
- *-------------------------------------------------------------------------
- */
+/* Recover the original execution after a failed local handoff postcheck.
+ * Actual PCM/native/IO/DONE bodies run; admission and event leaves are
+ * controlled. No test here qualifies a whole host interleaving row. */
 #include "test_cluster_native_read_settle_fixture.inc"
 
 static ResourceXDeliveryClaim resumed_execution;

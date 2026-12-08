@@ -7,13 +7,8 @@
  * src/include/commands/user.h
  *
  *-------------------------------------------------------------------------
- */
-
-/*
- * PGRAC MODIFICATIONS
- * Modified by: SqlRush <sqlrush@gmail.com>
- *
- * Declare the DROP OWNED preflight and its top-level context argument.
+ 
+ * PGRAC: cluster modifications
  */
 #ifndef USER_H
 #define USER_H

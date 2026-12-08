@@ -140,9 +140,10 @@ typedef enum PhaseRunResult {
  *	message"; otherwise the override is passed through (caller owns).
  */
 typedef struct PhaseRunFailContext {
-	int errcode;		 /* handler-specific SQLSTATE; 0 = driver default 53R09 */
-	const char *errmsg;	 /* optional override; NULL = driver default */
-	const char *errhint; /* optional override; NULL = driver default */
+	int errcode;		   /* handler-specific SQLSTATE; 0 = driver default 53R09 */
+	const char *errmsg;	   /* optional override; NULL = driver default */
+	const char *errdetail; /* optional override; NULL = omit DETAIL */
+	const char *errhint;   /* optional override; NULL = driver default */
 } PhaseRunFailContext;
 
 

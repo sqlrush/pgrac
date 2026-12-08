@@ -178,19 +178,26 @@ extern void cluster_vis_memo_install(const ClusterTTStatusKey *key, uint8 status
 
 /*
  * By-xid terminal memo for remote visibility verdict consumers (recycled
- * remote ITL refs and fresh-ref misses on striped xids).
+ * remote ITL refs, fresh-ref misses, and live overlay-miss pulls on striped
+ * xids).
  *
  * Keyed by (origin_node_id, cluster_epoch, local_xid) and fenced by the same
  * backend-local (MyProc->lxid, current_epoch) retirement domain and
- * cluster.page_scn_shortcut gate as cluster_vis_memo_probe/install.  Only
- * origin-proven exact terminal facts enter: COMMITTED with a valid exact SCN,
- * or ABORTED.  IN_PROGRESS, UNKNOWN, and bound-only horizon commits never
- * enter.
+ * cluster.page_scn_shortcut gate as cluster_vis_memo_probe/install.  Accepts
+ * origin-proven exact terminal outcomes (COMMITTED + exact SCN, or ABORTED)
+ * and origin-proven COMMITTED_BELOW_HORIZON upper bounds (is_bound=true).  A
+ * cached bound hits ONLY when cluster_vis_committed_bound_admissible(bound,
+ * read_scn) holds, and always returns *is_bound_out = true; otherwise the
+ * probe misses so the caller issues the RPC normally.  An exact entry is never
+ * downgraded by a bound, a tighter bound replaces a looser bound, and
+ * IN_PROGRESS / UNKNOWN / fail-closed outcomes never enter.
  */
 extern bool cluster_vis_memo_probe_by_xid(uint16 origin_node_id, uint32 cluster_epoch,
-										  TransactionId local_xid, uint8 *status_out, SCN *scn_out);
+										  TransactionId local_xid, SCN read_scn, uint8 *status_out,
+										  SCN *scn_out, bool *is_bound_out);
 extern void cluster_vis_memo_install_by_xid(uint16 origin_node_id, uint32 cluster_epoch,
-											TransactionId local_xid, uint8 status, SCN commit_scn);
+											TransactionId local_xid, uint8 status, SCN commit_scn,
+											bool is_bound);
 
 /*
  * Backend-local per-transaction/per-scan remote visibility counters.
@@ -207,6 +214,7 @@ typedef struct ClusterRtvisScanStats {
 	uint64 memo_hits;			  /* exact-key + by-xid terminal memo hits */
 	uint64 exact_memo_hits;		  /* exact ClusterTTStatusKey memo hits */
 	uint64 by_xid_memo_hits;	  /* by-xid (origin, epoch, xid) memo hits */
+	uint64 bound_memo_hits;		  /* by-xid COMMITTED_BELOW_HORIZON bound hits */
 	uint64 memo_installs;		  /* exact-key + by-xid terminal memo installs */
 	uint64 distinct_remote_xids;  /* distinct remote (origin, xid) observed */
 	uint64 distinct_xid_overflow; /* distinct-set overflow count */

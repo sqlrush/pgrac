@@ -425,8 +425,9 @@ sub get_pgstat_counter
 #	(stage 0.29 diagnostic snapshot).
 #
 #	Wraps SELECT value FROM pg_cluster_state WHERE category=$cat AND
-#	key=$key.  pg_cluster_state never returns NULL values; missing
-#	(category, key) pair results in safe_psql empty string.
+#	key=$key.  Assert-only keys (such as tt_status.self_consumer_hit_count)
+#	return SQL NULL in non-assert builds; missing (category, key) pairs and
+#	SQL NULL values both result in safe_psql empty string.
 #
 # Args:
 #	$category: dump category (e.g. 'shmem' / 'guc' / 'inject')

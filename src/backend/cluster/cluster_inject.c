@@ -982,6 +982,26 @@ static ClusterInjectPoint cluster_injection_registry[] = {
 	 * parameter selects ACTIVE_PROOF_READY / ACK_DURABLE /
 	 * CERTIFICATE_READY; no authority byte is supplied by this registry. */
 	{ .name = "cluster-ctrc-stage-barrier" },
+
+	/* PGRAC: scheduling-only seam between a zero-match durable TT scan and
+	 * post-scan CLOG sampling (spec-3.22). */
+	{ .name = "cluster-lms-verdict-zero-match-before-clog" },
+
+	/*
+	 * PGRAC: scheduling-only deferral seams for dropped-object PCM directory
+	 * retirement during normal stop.  Active only under ENABLE_INJECTION;
+	 * skipping only defers retirement so the native bounded reclaim path
+	 * retires every dropped entry once disarmed or once skipn exhausts.
+	 */
+	{ .name = "cluster-pcm-bg-object-retire-skip" },
+	{ .name = "cluster-normal-stop-drain-reclaim-skip" },
+
+	/*
+	 * PGRAC: test-only seam to skip Phase-2 cross-node storage rename ACK writes
+	 * in ENABLE_INJECTION builds so startup contract-unverified fail-closed
+	 * paths can be exercised deterministically.
+	 */
+	{ .name = "cluster-cf-phase2-skip-ack" },
 };
 
 #define CLUSTER_INJECTION_COUNT lengthof(cluster_injection_registry)

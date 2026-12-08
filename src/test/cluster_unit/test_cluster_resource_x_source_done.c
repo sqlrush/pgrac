@@ -1,25 +1,6 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_resource_x_source_done.c
- *	  Test source completion at the master.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_resource_x_source_done.c
- *
- * NOTES
- *	  Real master ingress, canonical A and original holder ACK. Native C
- *	  and source capture are authenticated peer inputs, not native
- *	  qualification. A ready snapshot is evidence for settlement, never a
- *	  consumed ACK/grant.
- *
- *-------------------------------------------------------------------------
- */
+/* Real master ingress, canonical A and original holder ACK. Native C and
+ * source capture are authenticated peer inputs, not native qualification.
+ * A ready snapshot is evidence for settlement, never a consumed ACK/grant. */
 #include "test_cluster_resource_x_source_ack_fixture.inc"
 #include "test_cluster_resource_x_master_done_ingress.inc"
 

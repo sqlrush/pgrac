@@ -16,6 +16,8 @@ int origin_resolver_fixture_main(void);
 #define uba_origin_node_id origin_unused_uba_stub
 #define cluster_xid_provably_foreign origin_unused_foreign_stub
 #define cluster_itl_cleanout_lazy origin_unused_cleanout_stub
+#define cluster_itl_cleanout_batch_active_for origin_unused_cleanout_batch_active_stub
+#define cluster_itl_cleanout_batch_note origin_unused_cleanout_batch_note_stub
 #include "test_cluster_r4_scratch_resolver.c"
 #include "cluster/cluster_catalog_trace.h"
 #undef main
@@ -23,12 +25,17 @@ int origin_resolver_fixture_main(void);
 #undef uba_origin_node_id
 #undef cluster_xid_provably_foreign
 #undef cluster_itl_cleanout_lazy
+#undef cluster_itl_cleanout_batch_active_for
+#undef cluster_itl_cleanout_batch_note
 
 #include "cluster/cluster_cr_tuple.h"
 #include "cluster/cluster_cr_apply.h"
 extern NodeId uba_origin_node_id(UBA address);
 extern bool cluster_xid_provably_foreign(TransactionId xid);
 extern bool cluster_itl_cleanout_lazy(Buffer buffer, uint8 index, TransactionId xid, SCN scn);
+extern bool cluster_itl_cleanout_batch_active_for(Buffer buf, SCN snapshot_read_scn);
+extern void cluster_itl_cleanout_batch_note(Buffer buf, TransactionId xid, SCN proof_scn,
+											uint8 slot_idx, bool cross_slot_ok, bool stamp_slot);
 extern ClusterCrVerdict cluster_cr_satisfies_mvcc(HeapTuple tuple, Snapshot snapshot, Buffer buffer,
 												  bool *visible);
 #include "../../backend/cluster/cluster_uba.c"
@@ -36,6 +43,21 @@ extern ClusterCrVerdict cluster_cr_satisfies_mvcc(HeapTuple tuple, Snapshot snap
 
 static int origin_cleanout_locks;
 static int origin_cleanout_unlocks;
+
+volatile uint32 CritSectionCount = 0;
+
+void
+MarkBufferDirty(Buffer buffer pg_attribute_unused())
+{
+	ut_hint_mutations++;
+}
+
+XLogRecPtr
+log_newpage_buffer(Buffer buffer pg_attribute_unused(), bool page_std pg_attribute_unused())
+{
+	ut_hint_mutations++;
+	return InvalidXLogRecPtr;
+}
 
 /* Only locking is a fixture; the xid recheck and page mutation are real. */
 bool
@@ -332,7 +354,8 @@ UT_TEST(real_cleanout_positive_control_does_mutate_exact_creator)
 	UT_ASSERT_EQ(slot->commit_scn, UT_COMMIT_SCN);
 	UT_ASSERT_EQ(origin_cleanout_locks, 1);
 	UT_ASSERT_EQ(origin_cleanout_unlocks, 1);
-	UT_ASSERT_EQ(ut_hint_mutations, 1);
+	/* BufferIsPermanent() probe + MarkBufferDirtyHint() on non-permanent buffer. */
+	UT_ASSERT_EQ(ut_hint_mutations, 2);
 }
 
 static void

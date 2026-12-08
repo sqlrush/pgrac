@@ -86,7 +86,7 @@ static sigjmp_buf failure_jump;
 static int current_aux;
 static int aux_writes, heap_writes, wal_writes, aux_locks, aux_unlocks;
 static int clear_failures, set_failures, recent_races;
-static int old_handle_releases, vm_reads_under_heap, heap_reentries;
+static int old_handle_releases, vm_reads_under_heap, heap_reentries, vm_status_reads;
 static int operation_begins, operation_ends, operation_sequences;
 static int errors, cancel_on_retry, invalidate_proof_on_retry;
 static Size fsm_available;
@@ -316,6 +316,7 @@ vm_unheld_content_lock(Buffer buffer)
 {
 	UT_ASSERT(!cluster_shared_config);
 	UT_ASSERT(refs[buffer - 1] > 0);
+	vm_status_reads++;
 	return NULL;
 }
 #include "test_cluster_pcm_aux_vm_mutation.inc"
@@ -436,7 +437,7 @@ fixture_reset(ForkNumber fork)
 	current_aux = 0;
 	aux_writes = heap_writes = wal_writes = aux_locks = aux_unlocks = 0;
 	clear_failures = set_failures = recent_races = 0;
-	old_handle_releases = vm_reads_under_heap = heap_reentries = 0;
+	old_handle_releases = vm_reads_under_heap = heap_reentries = vm_status_reads = 0;
 	operation_begins = operation_ends = operation_sequences = errors = 0;
 	cancel_on_retry = invalidate_proof_on_retry = 0;
 	fsm_available = BLCKSZ / 256;
@@ -468,15 +469,60 @@ UT_TEST(actual_vm_consumer_requalifies_both_stages_without_replaying_clear)
 	run_cycle(VISIBILITYMAP_FORKNUM);
 	UT_ASSERT_EQ(aux_writes, 2);
 	UT_ASSERT_EQ(wal_writes, 1);
-	UT_ASSERT_EQ(aux_locks, 2);
-	UT_ASSERT_EQ(aux_unlocks, 2);
+	UT_ASSERT_EQ(aux_locks, 3);
+	UT_ASSERT_EQ(aux_unlocks, 3);
 	UT_ASSERT_EQ(operation_sequences, 1);
 	UT_ASSERT_EQ(operation_begins, 1);
 	UT_ASSERT_EQ(operation_ends, 1);
 	UT_ASSERT_EQ(old_handle_releases, 0);
 	UT_ASSERT_EQ(vm_reads_under_heap, 0);
+	UT_ASSERT_EQ(vm_status_reads, 0);
 	UT_ASSERT_EQ(refs[0] + refs[1] + refs[2], 0);
+	UT_ASSERT_EQ(((const uint8 *)PageGetContents(pages[current_aux].data))[0],
+				 VISIBILITYMAP_VALID_BITS);
 	UT_ASSERT(heap_reentries >= 5);
+}
+
+UT_TEST(actual_vm_consumer_rejects_unset_vm_without_share_status_read)
+{
+	fixture_reset(VISIBILITYMAP_FORKNUM);
+	((char *)PageGetContents(pages[0].data))[0] = 0;
+	if (sigsetjmp(failure_jump, 1) == 0) {
+		run_cycle(VISIBILITYMAP_FORKNUM);
+		UT_ASSERT(false);
+	}
+	UT_ASSERT_EQ(errors, 1);
+	UT_ASSERT_EQ(vm_status_reads, 0);
+	UT_ASSERT_EQ(aux_locks, 1);
+	UT_ASSERT_EQ(aux_unlocks, 1);
+	UT_ASSERT(!locks[0]);
+	UT_ASSERT_EQ(aux_writes, 0);
+	UT_ASSERT_EQ(wal_writes, 0);
+	UT_ASSERT_EQ(operation_ends, 0);
+	UT_ASSERT_EQ(((const uint8 *)PageGetContents(pages[0].data))[0], 0);
+}
+
+UT_TEST(actual_vm_consumer_rejects_half_set_vm_without_share_status_read)
+{
+	const uint8 half_states[2] = { VISIBILITYMAP_ALL_VISIBLE, VISIBILITYMAP_ALL_FROZEN };
+
+	for (int i = 0; i < 2; i++) {
+		fixture_reset(VISIBILITYMAP_FORKNUM);
+		((uint8 *)PageGetContents(pages[0].data))[0] = half_states[i];
+		if (sigsetjmp(failure_jump, 1) == 0) {
+			run_cycle(VISIBILITYMAP_FORKNUM);
+			UT_ASSERT(false);
+		}
+		UT_ASSERT_EQ(errors, 1);
+		UT_ASSERT_EQ(vm_status_reads, 0);
+		UT_ASSERT_EQ(aux_locks, 1);
+		UT_ASSERT_EQ(aux_unlocks, 1);
+		UT_ASSERT(!locks[0]);
+		UT_ASSERT_EQ(aux_writes, 0);
+		UT_ASSERT_EQ(wal_writes, 0);
+		UT_ASSERT_EQ(operation_ends, 0);
+		UT_ASSERT_EQ(((const uint8 *)PageGetContents(pages[0].data))[0], half_states[i]);
+	}
 }
 
 UT_TEST(actual_vm_unchanged_clear_is_completed_not_retry)
@@ -1052,10 +1098,12 @@ UT_TEST(actual_pretoast_vm_retry_refreshes_predecessor_before_l2)
 int
 main(void)
 {
-	UT_PLAN(29);
+	UT_PLAN(31);
 	UT_RUN(actual_shared_hio_reads_identity_before_locks_and_versions_existing_zero);
 	UT_RUN(actual_shared_hio_missing_identity_stops_before_page_access);
 	UT_RUN(actual_vm_consumer_requalifies_both_stages_without_replaying_clear);
+	UT_RUN(actual_vm_consumer_rejects_unset_vm_without_share_status_read);
+	UT_RUN(actual_vm_consumer_rejects_half_set_vm_without_share_status_read);
 	UT_RUN(actual_vm_unchanged_clear_is_completed_not_retry);
 	UT_RUN(actual_consumer_rejects_stale_heap_proof_before_restoring_vm);
 	UT_RUN(actual_consumer_cancellation_does_not_report_completion);

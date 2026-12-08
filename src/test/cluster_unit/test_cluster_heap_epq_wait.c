@@ -7,6 +7,8 @@
 #include "access/htup_details.h"
 #include "access/xact.h"
 #include "access/tsmapi.h"
+#include "cluster/cluster_itl.h"
+#include "cluster/cluster_itl_cleanout.h"
 #include "cluster/cluster_mode.h"
 #include "nodes/execnodes.h"
 #include "storage/lmgr.h"
@@ -46,6 +48,8 @@ static int proved_entry_calls, dispatch_entry_calls;
 static bool replace_on_unlock;
 static bool replace_on_lock;
 static bool scan_lifetime_case;
+static bool cleanout_vis_throw;
+static int cleanout_batch_begin_calls, cleanout_batch_end_calls, cleanout_batch_reset_calls;
 volatile sig_atomic_t InterruptPending;
 volatile uint32 InterruptHoldoffCount;
 volatile uint32 CritSectionCount;
@@ -276,6 +280,22 @@ ReadBuffer(Relation relation, BlockNumber block)
 	UT_ASSERT(block == 41 || (scan_lifetime_case && block == 40));
 	fetches++;
 	pins++;
+	if (leg == 9)
+		return 7;
+	if (leg == 8) {
+		PGAlignedBlock bytes;
+
+		fetches = 1;
+		PageInit(page, BLCKSZ, CLUSTER_ITL_SPECIAL_SIZE);
+		header->pd_flags |= PD_HAS_ITL;
+		memset(bytes.data, 0, BLCKSZ);
+		tuple = (HeapTupleHeader)bytes.data;
+		tuple->t_hoff = SizeofHeapTupleHeader;
+		HeapTupleHeaderSetXmin(tuple, 900);
+		ItemPointerSet(&tuple->t_ctid, block, 1);
+		UT_ASSERT_EQ(PageAddItem(page, bytes.data, sizeof(*tuple), 1, false, true), 1);
+		return 7;
+	}
 	if (leg == 7) {
 		PGAlignedBlock bytes;
 		OffsetNumber old_offset;
@@ -386,6 +406,9 @@ HeapTupleSatisfiesVisibility(HeapTuple tuple, Snapshot snapshot, Buffer buffer)
 	}
 	if (scan_lifetime_case) {
 		UT_ASSERT(content_locked);
+		if (cleanout_vis_throw)
+			ereport(ERROR,
+					(errcode(ERRCODE_INTERNAL_ERROR), errmsg("injected cleanout scan failure")));
 		return ItemPointerGetOffsetNumber(&tuple->t_self) == 2;
 	}
 	return visibility_fixture(tuple, snapshot, buffer, NULL, NULL);
@@ -628,6 +651,19 @@ UT_TEST(test_epq_relocated_live_successor_is_not_deleted)
 	check_epq_read_lifetime(true);
 }
 
+typedef struct ClusterCurrentMxOperationState {
+	int unused;
+} ClusterCurrentMxOperationState;
+
+static int current_mx_operation_finish_calls;
+
+static void
+cluster_current_mx_operation_finish(ClusterCurrentMxOperationState *operation)
+{
+	(void)operation;
+	current_mx_operation_finish_calls++;
+}
+
 static void
 check_locked_output_lifetime(bool replace)
 {
@@ -637,6 +673,7 @@ check_locked_output_lifetime(bool replace)
 	Buffer selected, *buffer = &selected;
 	PGAlignedBlock output;
 	char *owned_storage = output.data;
+	ClusterCurrentMxOperationState cluster_current_mx_operation = { 0 };
 	Page page;
 	ItemId lp;
 
@@ -644,6 +681,7 @@ check_locked_output_lifetime(bool replace)
 	pins = fetches = 0;
 	content_locked = false;
 	replace_on_unlock = replace;
+	current_mx_operation_finish_calls = 0;
 	selected = ReadBuffer(&relation, 41);
 	page = BufferGetPage(selected);
 	lp = PageGetItemId(page, 2);
@@ -655,6 +693,7 @@ check_locked_output_lifetime(bool replace)
 	 * boundary: this witness tests its bytes across content unlock. */
 #include "test_cluster_heap_lock_output.inc"
 	UT_ASSERT(!content_locked);
+	UT_ASSERT_EQ(current_mx_operation_finish_calls, 1);
 	UT_ASSERT_EQ(HeapTupleHeaderGetRawXmin(tuple->t_data), 900);
 	UT_ASSERT_EQ(ItemPointerGetOffsetNumber(&tuple->t_data->t_ctid), 2);
 	replace_on_unlock = false;
@@ -701,6 +740,7 @@ UT_TEST(test_compatible_self_lock_keeps_owned_output_after_unlock)
 	Buffer selected, *buffer = &selected;
 	PGAlignedBlock output;
 	char *owned_storage = output.data;
+	ClusterCurrentMxOperationState cluster_current_mx_operation = { 0 };
 	TransactionId xwait = 900;
 	uint16 infomask = HEAP_XMAX_LOCK_ONLY | HEAP_XMAX_KEYSHR_LOCK;
 	uint16 infomask2 = 0;
@@ -712,6 +752,7 @@ UT_TEST(test_compatible_self_lock_keeps_owned_output_after_unlock)
 	leg = 7;
 	pins = fetches = 0;
 	content_locked = replace_on_lock = replace_on_unlock = false;
+	current_mx_operation_finish_calls = 0;
 	self_xid_case = true;
 	selected = ReadBuffer(&relation, 41);
 	lp = PageGetItemId(BufferGetPage(selected), 2);
@@ -725,6 +766,7 @@ UT_TEST(test_compatible_self_lock_keeps_owned_output_after_unlock)
 #include "test_cluster_heap_lock_output.inc"
 	UT_ASSERT_EQ(result, TM_Ok);
 	UT_ASSERT(!content_locked);
+	UT_ASSERT_EQ(current_mx_operation_finish_calls, 1);
 	UT_ASSERT_EQ(HeapTupleHeaderGetRawXmin(tuple->t_data), 900);
 	UT_ASSERT_EQ(ItemPointerGetOffsetNumber(&tuple->t_data->t_ctid), 2);
 	replace_on_unlock = self_xid_case = false;
@@ -930,6 +972,63 @@ getmissingattr(TupleDesc desc, int attnum, bool *isnull)
 {
 	UT_ASSERT(false);
 	return 0;
+}
+
+#include "cluster/storage/cluster_smgr.h"
+#include "cluster/cluster_space_storage.h"
+
+bool
+BufferIsPermanent(Buffer buffer pg_attribute_unused())
+{
+	return false;
+}
+bool
+RecoveryInProgress(void)
+{
+	return false;
+}
+int
+cluster_smgr_which_for(RelFileLocator rlocator pg_attribute_unused(),
+					   BackendId backend pg_attribute_unused())
+{
+	return 0;
+}
+bool
+cluster_bufmgr_pcm_x_content_holder_write_permitted(BufferDesc *buf pg_attribute_unused())
+{
+	return false;
+}
+bool
+cluster_space_relation_get_identity(Relation relation pg_attribute_unused(),
+									ClusterSpaceIdentity *out pg_attribute_unused())
+{
+	return false;
+}
+
+void
+cluster_itl_cleanout_batch_begin(Buffer buf pg_attribute_unused(),
+								 XLogRecPtr page_lsn pg_attribute_unused(),
+								 SCN block_scn pg_attribute_unused(),
+								 SCN snapshot_read_scn pg_attribute_unused())
+{
+	cleanout_batch_begin_calls++;
+}
+bool
+cluster_itl_cleanout_batch_end(ClusterPageCleanoutBatch *out pg_attribute_unused())
+{
+	cleanout_batch_end_calls++;
+	return false;
+}
+void
+cluster_itl_cleanout_batch_reset(void)
+{
+	cleanout_batch_reset_calls++;
+}
+bool
+cluster_itl_cleanout_reader_batch_try(Buffer buf pg_attribute_unused(),
+									  const ClusterPageCleanoutBatch *batch pg_attribute_unused())
+{
+	return false;
 }
 
 #include "test_cluster_heap_scan_lifetime.inc"
@@ -1158,6 +1257,168 @@ UT_TEST(test_materialized_snapshot_changed_length_refused)
 	check_materialized_snapshot(3);
 }
 
+typedef enum UtSnapshotCleanoutScenario {
+	UT_SNAP_ALLOW_XMIN_CLEANED = 0,
+	UT_SNAP_ALLOW_XMAX_CLEANED,
+	UT_SNAP_REJECT_MISSING_UPPER_SCN,
+	UT_SNAP_REJECT_LEGACY_392B,
+	UT_SNAP_REJECT_CLEAR_CLEANED,
+	UT_SNAP_REJECT_NON_CLEANED_BIT,
+	UT_SNAP_REJECT_PAYLOAD_BYTE,
+	UT_SNAP_REJECT_XMAX_LOCK_ONLY,
+	UT_SNAP_REJECT_CTID_CHANGE
+} UtSnapshotCleanoutScenario;
+
+static void
+check_materialized_snapshot_cleanout(UtSnapshotCleanoutScenario scenario, bool expect_allowed)
+{
+	RelationData relation = { 0 };
+	FormData_pg_class form = { 0 };
+	SnapshotData snapshot = { .snapshot_type = SNAPSHOT_MVCC };
+	BufferHeapTupleTableSlot slot = { .base.base.tts_ops = &TTSOpsBufferHeapTuple };
+	PGAlignedBlock owned;
+	PGAlignedBlock raw_tuple;
+	HeapTupleData tuple;
+	Page page = (Page)fetch_pages[6].data;
+	PageHeader hdr = (PageHeader)page;
+	ItemId lp;
+	HeapTupleHeader htup;
+	Size tuple_len = MAXALIGN(SizeofHeapTupleHeader) + 8;
+	volatile bool caught = false, visible = false;
+
+	leg = 9;
+	pins = fetches = 0;
+	content_locked = replace_on_lock = replace_on_unlock = false;
+	cluster_enabled = true;
+	relation.rd_rel = &form;
+	relation.rd_id = 123;
+	form.relpersistence = RELPERSISTENCE_PERMANENT;
+
+	PageInit(page, BLCKSZ,
+			 scenario == UT_SNAP_REJECT_LEGACY_392B ? CLUSTER_ITL_SPECIAL_SIZE_V1
+													: CLUSTER_ITL_SPECIAL_SIZE);
+	hdr->pd_flags |= PD_HAS_ITL;
+	memset(raw_tuple.data, 0, tuple_len);
+	htup = (HeapTupleHeader)raw_tuple.data;
+	htup->t_hoff = MAXALIGN(SizeofHeapTupleHeader);
+	HeapTupleHeaderSetXmin(htup, 901);
+	ItemPointerSet(&htup->t_ctid, 41, 1);
+	UT_ASSERT_EQ(PageAddItem(page, raw_tuple.data, tuple_len, 1, false, true), 1);
+
+	memset(raw_tuple.data, 0, tuple_len);
+	htup = (HeapTupleHeader)raw_tuple.data;
+	htup->t_hoff = MAXALIGN(SizeofHeapTupleHeader);
+	HeapTupleHeaderSetXmin(htup, 900);
+	ItemPointerSet(&htup->t_ctid, 41, 2);
+	if (scenario == UT_SNAP_ALLOW_XMAX_CLEANED) {
+		htup->t_infomask = 0;
+		HeapTupleHeaderSetXmax(htup, 905);
+	} else if (scenario == UT_SNAP_REJECT_XMAX_LOCK_ONLY) {
+		htup->t_infomask = HEAP_XMAX_LOCK_ONLY | HEAP_XMAX_KEYSHR_LOCK;
+		HeapTupleHeaderSetXmax(htup, 905);
+	} else {
+		htup->t_infomask = HEAP_XMAX_INVALID;
+		HeapTupleHeaderSetXmax(htup, InvalidTransactionId);
+	}
+	if (scenario == UT_SNAP_REJECT_CLEAR_CLEANED) {
+		cluster_itl_cleanout_upper_scn_advance(page, (SCN)9001);
+		htup->t_infomask2 |= HEAP_CLUSTER_XMIN_CLEANED;
+	}
+	memset(raw_tuple.data + MAXALIGN(SizeofHeapTupleHeader), 0x5a, 8);
+	UT_ASSERT_EQ(PageAddItem(page, raw_tuple.data, tuple_len, 2, false, true), 2);
+
+	lp = PageGetItemId(page, 2);
+	tuple.t_len = ItemIdGetLength(lp);
+	tuple.t_data = (HeapTupleHeader)owned.data;
+	tuple.t_tableOid = 123;
+	ItemPointerSet(&tuple.t_self, 41, 2);
+	memcpy(owned.data, PageGetItem(page, lp), tuple.t_len);
+
+	/* Apply the post-materialization transition directly to the live page. */
+	htup = (HeapTupleHeader)PageGetItem(page, lp);
+	switch (scenario) {
+	case UT_SNAP_ALLOW_XMIN_CLEANED:
+		cluster_itl_cleanout_upper_scn_advance(page, (SCN)9001);
+		htup->t_infomask2 |= HEAP_CLUSTER_XMIN_CLEANED;
+		break;
+	case UT_SNAP_ALLOW_XMAX_CLEANED:
+		cluster_itl_cleanout_upper_scn_advance(page, (SCN)9001);
+		htup->t_infomask2 |= HEAP_CLUSTER_XMAX_CLEANED;
+		break;
+	case UT_SNAP_REJECT_MISSING_UPPER_SCN:
+		htup->t_infomask2 |= HEAP_CLUSTER_XMIN_CLEANED;
+		break;
+	case UT_SNAP_REJECT_LEGACY_392B:
+		htup->t_infomask2 |= HEAP_CLUSTER_XMIN_CLEANED;
+		break;
+	case UT_SNAP_REJECT_CLEAR_CLEANED:
+		htup->t_infomask2 &= (uint16)~HEAP_CLUSTER_XMIN_CLEANED;
+		break;
+	case UT_SNAP_REJECT_NON_CLEANED_BIT:
+		cluster_itl_cleanout_upper_scn_advance(page, (SCN)9001);
+		htup->t_infomask2 |= HEAP_CLUSTER_XMIN_CLEANED | HEAP_KEYS_UPDATED;
+		break;
+	case UT_SNAP_REJECT_PAYLOAD_BYTE:
+		cluster_itl_cleanout_upper_scn_advance(page, (SCN)9001);
+		htup->t_infomask2 |= HEAP_CLUSTER_XMIN_CLEANED;
+		((char *)htup)[MAXALIGN(SizeofHeapTupleHeader) + 3] ^= 0x01;
+		break;
+	case UT_SNAP_REJECT_XMAX_LOCK_ONLY:
+		cluster_itl_cleanout_upper_scn_advance(page, (SCN)9001);
+		htup->t_infomask2 |= HEAP_CLUSTER_XMAX_CLEANED;
+		break;
+	case UT_SNAP_REJECT_CTID_CHANGE:
+		cluster_itl_cleanout_upper_scn_advance(page, (SCN)9001);
+		htup->t_infomask2 |= HEAP_CLUSTER_XMIN_CLEANED;
+		ItemPointerSet(&htup->t_ctid, 41, 9);
+		break;
+	}
+
+	slot.base.tuple = &tuple;
+	slot.base.base.tts_tid = tuple.t_self;
+	slot.base.base.tts_tableOid = 123;
+	slot.base.base.tts_flags = TTS_FLAG_SHOULDFREE;
+	slot.buffer = InvalidBuffer;
+	snapshot_recheck_case = true;
+	snapshot_visibility_calls = 0;
+	PG_TRY();
+	{
+		visible = heapam_tuple_satisfies_snapshot(&relation, &slot.base.base, &snapshot);
+	}
+	PG_CATCH();
+	{
+		caught = true;
+	}
+	PG_END_TRY();
+	UT_ASSERT_EQ(caught, !expect_allowed);
+	UT_ASSERT_EQ(visible, expect_allowed);
+	UT_ASSERT_EQ(snapshot_visibility_calls, expect_allowed ? 1 : 0);
+	if (caught && content_locked)
+		LockBuffer(7, BUFFER_LOCK_UNLOCK);
+	if (caught && pins)
+		ReleaseBuffer(7);
+	UT_ASSERT_EQ(pins, 0);
+	UT_ASSERT(!content_locked);
+	snapshot_recheck_case = cluster_enabled = false;
+}
+
+UT_TEST(test_materialized_snapshot_tolerates_monotonic_cleanout_bits)
+{
+	check_materialized_snapshot_cleanout(UT_SNAP_ALLOW_XMIN_CLEANED, true);
+	check_materialized_snapshot_cleanout(UT_SNAP_ALLOW_XMAX_CLEANED, true);
+}
+
+UT_TEST(test_materialized_snapshot_rejects_invalid_cleanout_or_payload_drift)
+{
+	check_materialized_snapshot_cleanout(UT_SNAP_REJECT_MISSING_UPPER_SCN, false);
+	check_materialized_snapshot_cleanout(UT_SNAP_REJECT_LEGACY_392B, false);
+	check_materialized_snapshot_cleanout(UT_SNAP_REJECT_CLEAR_CLEANED, false);
+	check_materialized_snapshot_cleanout(UT_SNAP_REJECT_NON_CLEANED_BIT, false);
+	check_materialized_snapshot_cleanout(UT_SNAP_REJECT_PAYLOAD_BYTE, false);
+	check_materialized_snapshot_cleanout(UT_SNAP_REJECT_XMAX_LOCK_ONLY, false);
+	check_materialized_snapshot_cleanout(UT_SNAP_REJECT_CTID_CHANGE, false);
+}
+
 UT_TEST(test_index_snapshot_any_rebinds_and_recaptures_current_tuple)
 {
 	RelationData relation = { 0 };
@@ -1351,6 +1612,76 @@ UT_TEST(test_scan_result_survives_current_page_relocation)
 	cluster_enabled = scan_lifetime_case = false;
 }
 
+UT_TEST(test_heapgetpage_error_resets_cleanout_batch)
+{
+	RelationData relation = { 0 };
+	FormData_pg_class form = { 0 };
+	SnapshotData snapshot = { 0 };
+	HeapScanDescData scan = { 0 };
+	volatile bool caught = false;
+
+	leg = 8;
+	pins = fetches = 0;
+	content_locked = replace_on_lock = replace_on_unlock = false;
+	cluster_enabled = true;
+	scan_lifetime_case = true;
+	cleanout_vis_throw = true;
+	cleanout_batch_begin_calls = cleanout_batch_end_calls = cleanout_batch_reset_calls = 0;
+
+	relation.rd_rel = &form;
+	relation.rd_id = 123;
+	form.relpersistence = RELPERSISTENCE_PERMANENT;
+	snapshot.snapshot_type = SNAPSHOT_MVCC;
+	snapshot.cluster_source = SNAPSHOT_SOURCE_CLUSTER;
+	snapshot.read_scn = scn_encode(0, 500);
+	scan.rs_base.rs_rd = &relation;
+	scan.rs_base.rs_snapshot = &snapshot;
+	scan.rs_base.rs_flags = SO_ALLOW_PAGEMODE;
+	scan.rs_nblocks = 42;
+	scan.rs_cbuf = InvalidBuffer;
+
+	PG_TRY();
+	{
+		heapgetpage((TableScanDesc)&scan, 41);
+	}
+	PG_CATCH();
+	{
+		caught = true;
+	}
+	PG_END_TRY();
+
+	UT_ASSERT(caught);
+	UT_ASSERT_EQ(cleanout_batch_begin_calls, 1);
+	UT_ASSERT_EQ(cleanout_batch_end_calls, 0);
+	UT_ASSERT_EQ(cleanout_batch_reset_calls, 1);
+
+	/* Simulates transaction abort LWLockReleaseAll + pin release. */
+	content_locked = false;
+	ReleaseBuffer(scan.rs_cbuf);
+	scan.rs_cbuf = InvalidBuffer;
+
+	/* Normal completion calls batch_end once and batch_reset zero times. */
+	cleanout_vis_throw = false;
+	cleanout_batch_begin_calls = cleanout_batch_end_calls = cleanout_batch_reset_calls = 0;
+	caught = false;
+	PG_TRY();
+	{
+		heapgetpage((TableScanDesc)&scan, 41);
+	}
+	PG_CATCH();
+	{
+		caught = true;
+	}
+	PG_END_TRY();
+	UT_ASSERT(!caught);
+	UT_ASSERT(!content_locked);
+	UT_ASSERT_EQ(cleanout_batch_begin_calls, 1);
+	UT_ASSERT_EQ(cleanout_batch_end_calls, 1);
+	UT_ASSERT_EQ(cleanout_batch_reset_calls, 0);
+	ReleaseBuffer(scan.rs_cbuf);
+	cluster_enabled = scan_lifetime_case = false;
+}
+
 int
 errdetail(const char *fmt, ...)
 {
@@ -1431,7 +1762,10 @@ UT_TEST(test_index_exhaustion_evidence_distinguishes_no_tid_from_invisible_heap)
 int
 main(void)
 {
-	UT_PLAN(34);
+	UT_PLAN(37);
+	UT_RUN(test_materialized_snapshot_tolerates_monotonic_cleanout_bits);
+	UT_RUN(test_materialized_snapshot_rejects_invalid_cleanout_or_payload_drift);
+	UT_RUN(test_heapgetpage_error_resets_cleanout_batch);
 	UT_RUN(test_index_exhaustion_evidence_distinguishes_no_tid_from_invisible_heap);
 	UT_RUN(test_owned_scan_rejects_oversize_before_copy);
 	UT_RUN(test_rewrite_consumer_owns_temporary_pin_and_recaptured_bytes);

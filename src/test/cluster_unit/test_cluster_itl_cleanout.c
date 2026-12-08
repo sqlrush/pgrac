@@ -56,6 +56,8 @@
 #include <string.h>
 
 #include "access/transam.h"
+#include "access/xlog.h"
+#include "access/xloginsert.h"
 #include "cluster/cluster_itl_cleanout.h"
 #include "cluster/cluster_itl_slot.h"
 #include "cluster/cluster_scn.h"
@@ -128,6 +130,7 @@ int NLocBuffer = 0;
 char *BufferBlocks = NULL;
 Block *LocalBufferBlockPointers = NULL;
 bool cluster_shared_config = false;
+volatile uint32 CritSectionCount = 0;
 
 /* Guard-only fixture: shared publication is exercised with the real cache
  * and WAL producer in test_cluster_space_cache. It must not be reached here. */
@@ -143,6 +146,12 @@ cluster_space_hint_finish(Buffer buffer, bool standard, const RfPageProducerBatc
 }
 
 bool
+RecoveryInProgress(void)
+{
+	return false;
+}
+
+bool
 ConditionalLockBuffer(Buffer buffer pg_attribute_unused())
 {
 	return false;
@@ -153,6 +162,19 @@ LockBuffer(Buffer buffer pg_attribute_unused(), int mode pg_attribute_unused())
 void
 MarkBufferDirtyHint(Buffer buffer pg_attribute_unused(), bool buffer_std pg_attribute_unused())
 {}
+void
+MarkBufferDirty(Buffer buffer pg_attribute_unused())
+{}
+bool
+BufferIsPermanent(Buffer buffer pg_attribute_unused())
+{
+	return true;
+}
+XLogRecPtr
+log_newpage_buffer(Buffer buffer pg_attribute_unused(), bool page_std pg_attribute_unused())
+{
+	return InvalidXLogRecPtr;
+}
 
 
 /* ===== T1 / T2: API surface linkable ===== */

@@ -1,23 +1,5 @@
 #!/usr/bin/env perl
-#-------------------------------------------------------------------------
-#
-# 479_first_read_source_grant.pl
-#	  Test a remote read during a dirty holder's write.
-#
-# Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
-# Portions Copyright (c) 1994, Regents of the University of California
-# Portions Copyright (c) 2026, pgrac contributors
-#
-# Author: SqlRush <sqlrush@gmail.com>
-#
-# IDENTIFICATION
-#	  src/test/cluster_tap/t/479_first_read_source_grant.pl
-#
-# NOTES
-#	  Native miss while the dirty current holder owns a physical write
-#	  interval.
-#
-#-------------------------------------------------------------------------
+# Native miss while the dirty current holder owns a physical write interval.
 use strict;
 use warnings;
 use FindBin;

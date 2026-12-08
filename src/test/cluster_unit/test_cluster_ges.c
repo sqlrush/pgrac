@@ -681,6 +681,8 @@ static bool stub_pending_on_ready;
 static GesRequestPayload stub_backend_request_last;
 static GesReplyWaitEntry stub_reply_wait_entry;
 static uint64 stub_backend_request_ready_after = 0;
+static uint64 stub_backend_request_fail_from = 0;
+static uint64 stub_backend_request_fail_to = 0;
 static bool stub_cooperative_reply_table;
 static bool stub_cooperative_outbound_full;
 static bool stub_cooperative_reply_present;
@@ -843,7 +845,11 @@ cluster_grd_outbound_enqueue_backend_request(uint32 d pg_attribute_unused(), con
 	stub_backend_request_enqueue_count++;
 	if (p != NULL && l == sizeof(GesRequestPayload))
 		memcpy(&stub_backend_request_last, p, sizeof(stub_backend_request_last));
-	if (stub_cooperative_outbound_full)
+	if (stub_cooperative_outbound_full
+		|| (stub_backend_request_fail_from > 0
+			&& stub_backend_request_enqueue_count >= stub_backend_request_fail_from
+			&& (stub_backend_request_fail_to == 0
+				|| stub_backend_request_enqueue_count <= stub_backend_request_fail_to)))
 		return false;
 	if (stub_backend_request_ready_after > 0
 		&& stub_backend_request_enqueue_count >= stub_backend_request_ready_after) {
@@ -1513,6 +1519,7 @@ ConditionVariableTimedSleep(ConditionVariable *cv pg_attribute_unused(),
 	if (stub_cv_now_after_sleep > 0)
 		stub_now = stub_cv_now_after_sleep;
 	if (stub_cv_grant_on_wait > 0 && ++stub_cv_waits >= stub_cv_grant_on_wait) {
+		stub_reply_wait_entry.reply_opcode = GES_REPLY_OPCODE_GRANT;
 		stub_reply_wait_entry.ready = true;
 		stub_reply_wait_entry.reject_reason = GES_REJECT_REASON_NONE;
 	}
@@ -3690,10 +3697,287 @@ UT_TEST(test_unmanaged_ges_still_requires_actual_quorum)
 	stub_quorum = true;
 }
 
+/*
+ * A transiently full local outbound ring during retransmit must not abandon an
+ * in-flight remote REQUEST or RELEASE wait and escalate it into a lock error;
+ * the waiter skips the failed retransmit without consuming the finite-mode
+ * send budget and keeps waiting for the master reply (or a later retry once
+ * the ring drains).  Initial enqueue refusal still fails closed because no
+ * request reached the transport.
+ */
+UT_TEST(test_ges_retransmit_outbound_full_skips_retry_and_keeps_waiting)
+{
+	ClusterResId resid;
+	ClusterGrdHolderId holder;
+	ClusterGesHwGrant grant;
+	uint64 defer_before;
+	int cv_before;
+	uint32 result;
+
+	/* Leg 1: perpetual HW wait survives outbound-full retransmits until GRANT. */
+	memset(&resid, 0, sizeof(resid));
+	resid.type = CLUSTER_HW_RESID_TYPE;
+	resid.lockmethodid = DEFAULT_LOCKMETHOD;
+	resid.field1 = 5;
+	resid.field2 = 16392;
+	resid.field3 = 1663;
+	resid.field4 = 0;
+	memset(&holder, 0, sizeof(holder));
+	holder.node_id = cluster_node_id;
+	holder.procno = 21;
+	holder.cluster_epoch = cluster_epoch_get_current();
+	holder.request_id = UINT64CONST(2001);
+	memset(&grant, 0, sizeof(grant));
+
+	stub_authority_managed = false;
+	stub_remote_master = 7;
+	stub_reply_wait_insert_enabled = true;
+	stub_cooperative_reply_table = true;
+	stub_cooperative_reply_present = false;
+	stub_now = 0;
+	stub_clock_advances = false;
+	stub_cv_timeout_expires = true;
+	stub_cv_now_after_sleep = 0;
+	stub_cv_waits = 0;
+	stub_cv_grant_on_wait = 3;
+	stub_backend_request_enqueue_count = 0;
+	stub_backend_request_ready_after = 0;
+	stub_backend_request_fail_from = 2;
+	stub_backend_request_fail_to = 0;
+	defer_before = cluster_ges_request_defer_count();
+
+	result
+		= cluster_ges_send_hw_request_and_wait(&resid, &holder, holder.request_id, -1, 0, &grant);
+	UT_ASSERT_EQ(result, (uint32)GES_REJECT_REASON_NONE);
+	UT_ASSERT(grant.grant_observed);
+	UT_ASSERT(grant.cleanup_pending);
+	UT_ASSERT_EQ(stub_backend_request_enqueue_count, (uint64)4);
+	UT_ASSERT_EQ(cluster_ges_request_defer_count(), defer_before + 1);
+	UT_ASSERT_EQ(stub_cv_waits, 3);
+	stub_cooperative_reply_table = false;
+	stub_cooperative_reply_present = false;
+
+	/* Leg 2: finite REQUEST skips a transiently full retry, then succeeds on retry #2. */
+	memset(&resid, 0, sizeof(resid));
+	resid.type = LOCKTAG_RELATION;
+	resid.lockmethodid = DEFAULT_LOCKMETHOD;
+	resid.field1 = 5;
+	resid.field2 = 16392;
+	holder.procno = 22;
+	holder.request_id = UINT64CONST(2002);
+	stub_cv_waits = 0;
+	stub_cv_grant_on_wait = 0;
+	stub_backend_request_enqueue_count = 0;
+	stub_backend_request_fail_from = 2;
+	stub_backend_request_fail_to = 2;
+	stub_backend_request_ready_after = 3;
+	defer_before = cluster_ges_request_defer_count();
+
+	result = cluster_ges_send_request_and_wait(&resid, AccessExclusiveLock, &holder,
+											   holder.request_id, 60000, 0);
+	UT_ASSERT_EQ(result, (uint32)GES_REJECT_REASON_NONE);
+	UT_ASSERT_EQ(stub_backend_request_enqueue_count, (uint64)3);
+	UT_ASSERT_EQ(cluster_ges_request_defer_count(), defer_before + 2);
+
+	/*
+	 * Leg 3: finite REQUEST outbound ring stays full across all max_attempts
+	 * initial retry windows, then drains before deadline; skipped retries must
+	 * not exhaust the send budget, so the next window recovers and gets GRANT.
+	 */
+	holder.procno = 23;
+	holder.request_id = UINT64CONST(2003);
+	stub_now = 0;
+	stub_clock_advances = true;
+	stub_cv_waits = 0;
+	stub_cv_grant_on_wait = 0;
+	stub_backend_request_enqueue_count = 0;
+	stub_backend_request_fail_from = 2;
+	stub_backend_request_fail_to = (uint64)(1 + cluster_ges_retransmit_max_attempts);
+	stub_backend_request_ready_after = (uint64)(2 + cluster_ges_retransmit_max_attempts);
+	defer_before = cluster_ges_request_defer_count();
+	cv_before = stub_cooperative_cv_calls;
+
+	result = cluster_ges_send_request_and_wait(&resid, AccessExclusiveLock, &holder,
+											   holder.request_id, 20, 0);
+	UT_ASSERT_EQ(result, (uint32)GES_REJECT_REASON_NONE);
+	UT_ASSERT_EQ(stub_backend_request_enqueue_count,
+				 (uint64)(2 + cluster_ges_retransmit_max_attempts));
+	UT_ASSERT_EQ(cluster_ges_request_defer_count(), defer_before + 2);
+	UT_ASSERT_EQ(stub_cooperative_cv_calls - cv_before, cluster_ges_retransmit_max_attempts + 1);
+	stub_clock_advances = false;
+	stub_now = 0;
+
+	/* Leg 4: finite RELEASE skips a transiently full retry, then completes on retry #2. */
+	holder.procno = 24;
+	holder.request_id = UINT64CONST(2004);
+	stub_backend_request_enqueue_count = 0;
+	stub_backend_request_fail_from = 2;
+	stub_backend_request_fail_to = 2;
+	stub_backend_request_ready_after = 3;
+	defer_before = cluster_ges_reply_defer_count();
+
+	result = cluster_ges_send_release_and_wait(&resid, &holder, holder.request_id, 60000, 0);
+	UT_ASSERT_EQ(result, (uint32)GES_REJECT_REASON_NONE);
+	UT_ASSERT_EQ(stub_backend_request_enqueue_count, (uint64)3);
+	UT_ASSERT_EQ(cluster_ges_reply_defer_count(), defer_before + 2);
+
+	/* Leg 5: initial-send outbound ring full still fails closed for REQUEST and RELEASE. */
+	holder.request_id = UINT64CONST(2005);
+	stub_backend_request_enqueue_count = 0;
+	stub_backend_request_fail_from = 1;
+	stub_backend_request_fail_to = 1;
+	stub_backend_request_ready_after = 0;
+	result = cluster_ges_send_request_and_wait(&resid, AccessExclusiveLock, &holder,
+											   holder.request_id, 60000, 0);
+	UT_ASSERT_EQ(result, (uint32)GES_REJECT_REASON_WORK_QUEUE_FULL);
+	UT_ASSERT_EQ(stub_backend_request_enqueue_count, (uint64)1);
+
+	stub_backend_request_enqueue_count = 0;
+	result = cluster_ges_send_release_and_wait(&resid, &holder, holder.request_id, 60000, 0);
+	UT_ASSERT_EQ(result, (uint32)GES_REJECT_REASON_WORK_QUEUE_FULL);
+	UT_ASSERT_EQ(stub_backend_request_enqueue_count, (uint64)1);
+
+	stub_backend_request_fail_from = 0;
+	stub_backend_request_fail_to = 0;
+	stub_backend_request_ready_after = 0;
+	stub_cv_grant_on_wait = 0;
+	stub_cv_waits = 0;
+	stub_cv_now_after_sleep = 0;
+	stub_reply_wait_insert_enabled = false;
+	stub_remote_master = -1;
+}
+
+/*
+ * RELEASE never queues behind lock conflicts on the master and matches only
+ * the exact 4-tuple grant instance (node_id, procno, cluster_epoch,
+ * request_id).  Finite-mode RELEASE must therefore keep retransmitting at the
+ * capped backoff past max_attempts until the ACK arrives or the original
+ * deadline terminates the wait, rather than aborting at 4/4 or sitting silent.
+ */
+UT_TEST(test_ges_release_retry_allowance_does_not_preempt_deadline)
+{
+	static const int fallback_timeouts[2] = { 0, -1 };
+	ClusterResId resid;
+	ClusterGrdHolderId holder;
+	uint64 defer_before;
+	int saved_timeout = cluster_ges_request_timeout_ms;
+	int cv_before;
+	int i;
+	uint32 result;
+
+	memset(&resid, 0, sizeof(resid));
+	resid.type = LOCKTAG_RELATION;
+	resid.lockmethodid = DEFAULT_LOCKMETHOD;
+	resid.field1 = 5;
+	resid.field2 = 16392;
+	memset(&holder, 0, sizeof(holder));
+	holder.node_id = cluster_node_id;
+	holder.procno = 25;
+	holder.cluster_epoch = cluster_epoch_get_current();
+
+	cluster_ges_request_timeout_ms = 60000;
+	stub_authority_managed = false;
+	stub_remote_master = 7;
+	stub_reply_wait_insert_enabled = true;
+	stub_cv_timeout_expires = true;
+	stub_cv_now_after_sleep = 0;
+	stub_cv_waits = 0;
+	stub_cv_grant_on_wait = 0;
+	stub_backend_request_fail_from = 0;
+	stub_backend_request_fail_to = 0;
+
+	/*
+	 * Leg 1: explicit finite timeout keeps retransmitting past max_attempts
+	 * so a RELEASE recovers as soon as transport recovers before deadline.
+	 */
+	holder.request_id = UINT64CONST(3001);
+	stub_now = 0;
+	stub_clock_advances = true;
+	stub_backend_request_enqueue_count = 0;
+	stub_backend_request_ready_after = (uint64)(1 + cluster_ges_retransmit_max_attempts + 3);
+	defer_before = cluster_ges_reply_defer_count();
+	cv_before = stub_cooperative_cv_calls;
+
+	result = cluster_ges_send_release_and_wait(&resid, &holder, holder.request_id, 60000, 0);
+	UT_ASSERT_EQ(result, (uint32)GES_REJECT_REASON_NONE);
+	UT_ASSERT_EQ(stub_backend_request_enqueue_count,
+				 (uint64)(1 + cluster_ges_retransmit_max_attempts + 3));
+	UT_ASSERT_EQ(cluster_ges_reply_defer_count(),
+				 defer_before + (uint64)(1 + cluster_ges_retransmit_max_attempts + 3));
+	UT_ASSERT_EQ(stub_cooperative_cv_calls - cv_before, cluster_ges_retransmit_max_attempts + 3);
+
+	/*
+	 * Leg 2: default (0) and HW-style (-1) callers under finite GUC also keep
+	 * retransmitting past max_attempts until ACK arrives before deadline.
+	 */
+	for (i = 0; i < 2; i++) {
+		holder.request_id = UINT64CONST(3002) + (uint64)i;
+		stub_now = 0;
+		stub_clock_advances = true;
+		stub_backend_request_enqueue_count = 0;
+		stub_backend_request_ready_after = (uint64)(1 + cluster_ges_retransmit_max_attempts + 2);
+
+		result = cluster_ges_send_release_and_wait(&resid, &holder, holder.request_id,
+												   fallback_timeouts[i], 0);
+		UT_ASSERT_EQ(result, (uint32)GES_REJECT_REASON_NONE);
+		UT_ASSERT_EQ(stub_backend_request_enqueue_count,
+					 (uint64)(1 + cluster_ges_retransmit_max_attempts + 2));
+	}
+
+	/*
+	 * Leg 3: RELEASE skips outbound-full retries past max_attempts and still
+	 * delivers and completes once the ring clears before deadline.
+	 */
+	holder.request_id = UINT64CONST(3004);
+	stub_now = 0;
+	stub_clock_advances = true;
+	stub_backend_request_enqueue_count = 0;
+	stub_backend_request_fail_from = 2;
+	stub_backend_request_fail_to = (uint64)(2 + cluster_ges_retransmit_max_attempts);
+	stub_backend_request_ready_after = (uint64)(3 + cluster_ges_retransmit_max_attempts);
+	defer_before = cluster_ges_reply_defer_count();
+
+	result = cluster_ges_send_release_and_wait(&resid, &holder, holder.request_id, 60000, 0);
+	UT_ASSERT_EQ(result, (uint32)GES_REJECT_REASON_NONE);
+	UT_ASSERT_EQ(stub_backend_request_enqueue_count,
+				 (uint64)(3 + cluster_ges_retransmit_max_attempts));
+	UT_ASSERT_EQ(cluster_ges_reply_defer_count(), defer_before + 2);
+
+	/*
+	 * Leg 4: when no ACK arrives, finite RELEASE continues low-frequency
+	 * retries up to the original deadline and then terminates with TIMEOUT.
+	 */
+	holder.request_id = UINT64CONST(3005);
+	stub_now = 0;
+	stub_clock_advances = true;
+	stub_backend_request_enqueue_count = 0;
+	stub_backend_request_fail_from = 0;
+	stub_backend_request_fail_to = 0;
+	stub_backend_request_ready_after = 0;
+	cv_before = stub_cooperative_cv_calls;
+
+	result = cluster_ges_send_release_and_wait(&resid, &holder, holder.request_id, 10, 0);
+	UT_ASSERT_EQ(result, (uint32)GES_REJECT_REASON_TIMEOUT);
+	UT_ASSERT_EQ(stub_cooperative_cv_calls - cv_before, 9);
+	UT_ASSERT_EQ(stub_backend_request_enqueue_count, (uint64)10);
+
+	cluster_ges_request_timeout_ms = saved_timeout;
+	stub_clock_advances = false;
+	stub_now = 0;
+	stub_backend_request_fail_from = 0;
+	stub_backend_request_fail_to = 0;
+	stub_backend_request_ready_after = 0;
+	stub_cv_grant_on_wait = 0;
+	stub_cv_waits = 0;
+	stub_cv_now_after_sleep = 0;
+	stub_reply_wait_insert_enabled = false;
+	stub_remote_master = -1;
+}
+
 int
 main(int argc pg_attribute_unused(), char *argv[] pg_attribute_unused())
 {
-	UT_PLAN(59);
+	UT_PLAN(61);
 	UT_RUN(test_block0_protected_failure_detail_is_not_elapsed_timeout);
 
 	UT_RUN(test_ges_request_handler_linkable);
@@ -3755,6 +4039,8 @@ main(int argc pg_attribute_unused(), char *argv[] pg_attribute_unused())
 	UT_RUN(test_finite_local_release_reuses_its_admitted_observation);
 	UT_RUN(test_no_wait_local_cleanup_retains_exact_release);
 	UT_RUN(test_unmanaged_ges_still_requires_actual_quorum);
+	UT_RUN(test_ges_retransmit_outbound_full_skips_retry_and_keeps_waiting);
+	UT_RUN(test_ges_release_retry_allowance_does_not_preempt_deadline);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

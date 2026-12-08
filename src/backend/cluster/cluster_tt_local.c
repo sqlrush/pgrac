@@ -16,11 +16,11 @@
  *	      cluster_tt_status_flush_all() to clear all provisional ids
  *	      before swapping to real TT slot allocator output.
  *
- *	  Caller: D6 xact.c commit/abort hook.  spec-3.1 v0.4 N7 requires
- *	  D6 to additionally re-`cluster_tt_status_lookup_exact` the just-
- *	  installed key in every build to prove the D5/D6 path is wired
- *	  (not dead helper); assert builds add an assertion on top of the
- *	  runtime counter evidence.
+ *	  Caller: D6 xact.c commit/abort hook.  In assert builds
+ *	  (USE_ASSERT_CHECKING), install_key() also performs the spec-3.1
+ *	  v0.4 N7 self-consumer lookup and bumps self_consumer_hit_count;
+ *	  non-assert builds skip the relookup and report SQL NULL for that
+ *	  key in pg_cluster_state.
  *
  * Copyright (c) 1996-2024, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -650,8 +650,8 @@ install_binding_aliases(const ClusterTTLocalBinding *binding, ClusterTTStatus st
 }
 
 /*
- * install_status -- common path for commit / abort install + N7
- * self-consumer lookup.
+ * install_status -- common path for commit / abort install (plus N7
+ * self-consumer lookup in assert builds).
  *
  * spec-3.3 D6: commit_scn flows in from the caller. For COMMITTED status
  * the caller (cluster_tt_local_record_commit) must pass a real SCN that
@@ -684,8 +684,9 @@ install_status(TransactionId xid, ClusterTTStatus status, SCN commit_scn)
 	/*
 	 * spec-3.3 D6 (L181 chain step 2): install in-memory overlay entry
 	 * with the real commit_scn (or InvalidScn on abort). The overlay
-	 * carries commit_scn to (a) self-consumer N7 lookup and (b) the wire
-	 * emit path which will ship it to peers in V2 hints (D8).
+	 * carries commit_scn to (a) the assert-build N7 self-consumer lookup
+	 * and (b) the wire emit path which will ship it to peers in V2 hints
+	 * (D8).
 	 */
 	install_key(binding, &key, status, commit_scn);
 	install_binding_aliases(binding, status, commit_scn);

@@ -9,7 +9,9 @@
 #      - pg_cluster_state view returns >= 20 rows (stage 0 ~25).
 #      - All 7 categories are present (shmem / guc / ic / inject /
 #        pgstat / conf / phase).
-#      - Column types are (text, text, text); no NULL values.
+#      - Column types are (text, text, text); no NULL values except
+#        assert-only keys (tt_status.self_consumer_hit_count) in
+#        non-assert builds.
 #      - shmem.magic equals the expected CLUSTER_SHMEM_MAGIC value
 #        (0x50475243 / "PGRC" little-endian).
 #      - guc.cluster.node_id reflects the live GUC value.
@@ -64,8 +66,8 @@ is( $node->safe_psql(
 		q{SELECT string_agg(DISTINCT category COLLATE "C", ','
 		      ORDER BY category COLLATE "C")
 		    FROM pg_cluster_state}),
-	'advisory,block_format,buffer_format,catalog,cf,cluster_cssd,cluster_stats,conf,cr,cr_coord,cr_pool,ctrc,diag,dl,gcs,gcs_recovery,ges,grd,grd_recovery,guc,hang,hw,ic,inject,ir,ko,lck,lmd,lmon,lms,multixact_current,normal_start,pcm,pgstat,phase,r4,reconfig,reconfig_join,reconfig_touched,recovery,resolver_cache,scn,sequence,shared_fs,shmem,sinval,smart_fusion,ts,tt_2pc,tt_recovery,tt_status,tt_status_hint,undo,undo.cleaner.worker.0,undo.cleaner.worker.1,undo.cleaner.worker.2,undo.cleaner.worker.3,undo.cleaner.worker.4,undo.cleaner.worker.5,undo.cleaner.worker.6,undo.cleaner.worker.7,undo_cleaner,update_trace,update_trace_event,visibility,wal_thread,write_fence,xid_stripe,xnode_lever,xnode_profile',
-	'all 70 categories appear (including normal-start, CTRC, cleaner workers and update trace)');
+	'advisory,block_format,buffer_format,catalog,cf,cluster_cssd,cluster_stats,conf,cr,cr_coord,cr_pool,ctrc,diag,dl,gcs,gcs_recovery,ges,grd,grd_recovery,guc,hang,hw,ic,inject,ir,ko,lck,lifecycle,lmd,lmon,lms,multixact_current,normal_start,pcm,pgstat,phase,r4,reconfig,reconfig_join,reconfig_touched,recovery,resolver_cache,scn,sequence,shared_fs,shmem,sinval,smart_fusion,ts,tt_2pc,tt_recovery,tt_status,tt_status_hint,undo,undo.cleaner.worker.0,undo.cleaner.worker.1,undo.cleaner.worker.2,undo.cleaner.worker.3,undo.cleaner.worker.4,undo.cleaner.worker.5,undo.cleaner.worker.6,undo.cleaner.worker.7,undo_cleaner,update_trace,update_trace_event,visibility,wal_thread,write_fence,xid_stripe,xnode_lever,xnode_profile',
+	'all 71 categories appear (including lifecycle, normal-start, CTRC, cleaner workers and update trace)');
 
 is( $node->safe_psql('postgres',
 			q{SELECT count(*) FROM pg_cluster_state WHERE category='gcs'}),
@@ -88,14 +90,36 @@ is( $node->safe_psql(
 
 
 # ----------
-# Test 4: No NULL values (spec-0.29 §3.2 contract).
+# Test 4: NULL value contract (spec-0.29 section 3.2 + assert-only key contract).
 # ----------
+my $debug_assertions = $node->safe_psql('postgres', 'SHOW debug_assertions');
+ok($debug_assertions eq 'on' || $debug_assertions eq 'off',
+	"debug_assertions GUC is on or off (got '$debug_assertions')");
+
 is( $node->safe_psql(
 		'postgres',
 		q{SELECT count(*) FROM pg_cluster_state
-		   WHERE category IS NULL OR key IS NULL OR value IS NULL}),
+		   WHERE category IS NULL OR key IS NULL}),
 	'0',
-	'pg_cluster_state has no NULL values (NOT NULL contract)');
+	'pg_cluster_state has no NULL category or key');
+
+if ($debug_assertions eq 'on')
+{
+	is( $node->safe_psql(
+			'postgres',
+			q{SELECT count(*) FROM pg_cluster_state WHERE value IS NULL}),
+		'0',
+		'pg_cluster_state has no NULL values in assert build');
+}
+else
+{
+	is( $node->safe_psql(
+			'postgres',
+			q{SELECT string_agg(category || '.' || key, ',' ORDER BY category, key)
+			    FROM pg_cluster_state WHERE value IS NULL}),
+		'tt_status.self_consumer_hit_count',
+		'pg_cluster_state NULL values in non-assert build are exclusively tt_status.self_consumer_hit_count');
+}
 
 is(
 	$node->get_cluster_state_value('pcm', 'resource_x_proof_readiness'),
@@ -134,15 +158,15 @@ is( $node->safe_psql(
 		'postgres',
 		q{SELECT count(*) FROM pg_cluster_state
 		   WHERE category='inject' AND key LIKE '%.fault_type'}),
-	'187',
-	'all 187 injection points have a .fault_type entry, including the CTRC stage barrier');
+	'195',
+	'all 195 injection points have a .fault_type entry');
 
 is( $node->safe_psql(
 		'postgres',
 		q{SELECT count(*) FROM pg_cluster_state
 		   WHERE category='inject' AND key LIKE '%.hits'}),
-	'187',
-	'all 187 injection points have a .hits entry, including the CTRC stage barrier');
+	'195',
+	'all 195 injection points have a .hits entry');
 
 
 # ----------

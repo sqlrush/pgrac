@@ -1,23 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_heap_pair_scope.c
- *	  Test lock ordering for heap page pairs.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_heap_pair_scope.c
- *
- * NOTES
- *	  Execute the real ordered heap-pair admission boundary with
- *	  controlled locks.
- *
- *-------------------------------------------------------------------------
- */
+/* Execute the real ordered heap-pair admission boundary with controlled locks. */
 #include "postgres.h"
 
 #include "catalog/pg_class.h"

@@ -2256,6 +2256,15 @@ cluster_ic_tier1_my_data_channel(void)
 void
 cluster_lms_obs_note_conn_reset(void)
 {}
+int cluster_injection_armed_count = 0;
+bool
+cluster_injection_is_armed(const char *name pg_attribute_unused())
+{
+	return false;
+}
+void
+cluster_injection_run(const char *name pg_attribute_unused())
+{}
 bool
 cluster_injection_should_skip(const char *name)
 {

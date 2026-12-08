@@ -1,22 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_g5_refs.c
- *	  Test directory references across holder retirement.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_g5_refs.c
- *
- * NOTES
- *	  The holder and retirement paths use the directory APIs directly.
- *
- *-------------------------------------------------------------------------
- */
+/* G5 Table B. Drive the directory APIs and the actual holder/retire producers. */
 int pcm_fixture_main(void);
 #define main pcm_fixture_main
 #define ConditionVariableTimedSleepWithCheck fixture_checked_delivery_sleep

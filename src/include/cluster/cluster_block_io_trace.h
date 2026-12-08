@@ -1,22 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * cluster_block_io_trace.h
- *	  Block I/O trace interface.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/include/cluster/cluster_block_io_trace.h
- *
- * NOTES
- *	  Block IO diagnostics; observations never grant buffer authority.
- *
- *-------------------------------------------------------------------------
- */
+/* Block IO diagnostics; observations never grant buffer authority. */
 #ifndef CLUSTER_BLOCK_IO_TRACE_H
 #define CLUSTER_BLOCK_IO_TRACE_H
 #include "cluster/cluster_pcm_read_source.h"

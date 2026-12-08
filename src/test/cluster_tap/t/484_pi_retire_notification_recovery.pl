@@ -1,23 +1,4 @@
 #!/usr/bin/env perl
-#-------------------------------------------------------------------------
-#
-# 484_pi_retire_notification_recovery.pl
-#	  Test restart during past-image retirement notifications.
-#
-# Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
-# Portions Copyright (c) 1994, Regents of the University of California
-# Portions Copyright (c) 2026, pgrac contributors
-#
-# Author: SqlRush <sqlrush@gmail.com>
-#
-# IDENTIFICATION
-#	  src/test/cluster_tap/t/484_pi_retire_notification_recovery.pl
-#
-# NOTES
-#	  The test checks holder releases and directory cleanup across master
-#	  restarts.
-#
-#-------------------------------------------------------------------------
 use strict;
 use warnings;
 use FindBin;

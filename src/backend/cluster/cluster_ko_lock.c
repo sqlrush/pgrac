@@ -231,6 +231,7 @@ typedef enum KoDropIdentityState {
 typedef struct KoDropIdentity {
 	KoDropIdentityState state;
 	bool committed_discard;
+	bool space_tombstoned;
 	uint32 next;
 	uint64 fence_serial;
 	ClusterKoSharedMessageV3 request;
@@ -1439,6 +1440,127 @@ cluster_ko_directory_drop_retired_v3(RelFileLocator locator)
 	/* Pure directory retirement needs the original entered-call drain too.
 	 * This immutable identity survives active fence/AX slot reclamation. */
 	return ko_directory_drop_at_least(locator, KO_DROP_IDENTITY_RETIRED);
+}
+
+static bool
+ko_incarnation_is_zero(const uint8 incarnation[16])
+{
+	unsigned i;
+
+	if (incarnation == NULL)
+		return true;
+	for (i = 0; i < 16; i++)
+		if (incarnation[i] != 0)
+			return false;
+	return true;
+}
+
+bool
+cluster_ko_directory_drop_retired_identity_v4(RelFileLocator locator, const uint8 incarnation[16],
+											  bool *space_tombstoned_out)
+{
+	ClusterWalSourceRef ref;
+	uint32 link;
+	bool matched = false;
+	bool tombstoned = false;
+
+	if (space_tombstoned_out != NULL)
+		*space_tombstoned_out = false;
+	if (!cluster_enabled || !cluster_shared_config || cluster_interconnect_tier != CLUSTER_IC_TIER_1
+		|| ko_state == NULL || RecoveryInProgress() || locator.spcOid == 0 || locator.relNumber == 0
+		|| ko_incarnation_is_zero(incarnation))
+		return false;
+	if (!cluster_wal_thread_current_v2_ref(&ref))
+		return false;
+
+	SpinLockAcquire(&ko_state->shared_lock);
+	link = ko_state->drop_buckets[ko_drop_bucket(locator)];
+	for (unsigned n = 0; link != 0; n++) {
+		const KoDropIdentity *identity;
+
+		if (link > KO_DROP_IDENTITY_CAPACITY || n >= KO_DROP_IDENTITY_CAPACITY) {
+			matched = false;
+			break;
+		}
+		identity = &ko_state->drop_identities[link - 1];
+		if (identity->state < KO_DROP_IDENTITY_RESERVED
+			|| identity->state > KO_DROP_IDENTITY_RETIRED || identity->fence_serial == 0
+			|| (identity->request.operation != CLUSTER_KO_SHARED_V3_OPERATION_DROP
+				&& (!identity->committed_discard
+					|| identity->request.operation
+						   != CLUSTER_KO_SHARED_V3_OPERATION_REWRITE_OLD))) {
+			matched = false;
+			break;
+		}
+		if (identity->state == KO_DROP_IDENTITY_RETIRED
+			&& RelFileLocatorEquals(identity->request.base.key.locator, locator)
+			&& identity->request.base.key.system_identifier == ref.claim.identity.system_identifier
+			&& identity->request.base.key.database_incarnation == ref.claim.database_incarnation
+			&& memcmp(identity->request.base.key.storage_uuid, ref.claim.identity.storage_uuid, 16)
+				   == 0
+			&& memcmp(identity->request.base.incarnation, incarnation, 16) == 0) {
+			matched = true;
+			tombstoned = identity->space_tombstoned;
+		}
+		link = identity->next;
+	}
+	SpinLockRelease(&ko_state->shared_lock);
+	if (matched && space_tombstoned_out != NULL)
+		*space_tombstoned_out = tombstoned;
+	return matched;
+}
+
+bool
+cluster_ko_directory_drop_mark_space_tombstoned_v4(RelFileLocator locator,
+												   const uint8 incarnation[16])
+{
+	ClusterWalSourceRef ref;
+	uint32 link;
+	KoDropIdentity *target = NULL;
+	bool valid_chain = true;
+
+	if (!cluster_enabled || !cluster_shared_config || cluster_interconnect_tier != CLUSTER_IC_TIER_1
+		|| ko_state == NULL || RecoveryInProgress() || locator.spcOid == 0 || locator.relNumber == 0
+		|| ko_incarnation_is_zero(incarnation))
+		return false;
+	if (!cluster_wal_thread_current_v2_ref(&ref))
+		return false;
+
+	SpinLockAcquire(&ko_state->shared_lock);
+	link = ko_state->drop_buckets[ko_drop_bucket(locator)];
+	for (unsigned n = 0; link != 0; n++) {
+		KoDropIdentity *identity;
+
+		if (link > KO_DROP_IDENTITY_CAPACITY || n >= KO_DROP_IDENTITY_CAPACITY) {
+			valid_chain = false;
+			break;
+		}
+		identity = &ko_state->drop_identities[link - 1];
+		if (identity->state < KO_DROP_IDENTITY_RESERVED
+			|| identity->state > KO_DROP_IDENTITY_RETIRED || identity->fence_serial == 0
+			|| (identity->request.operation != CLUSTER_KO_SHARED_V3_OPERATION_DROP
+				&& (!identity->committed_discard
+					|| identity->request.operation
+						   != CLUSTER_KO_SHARED_V3_OPERATION_REWRITE_OLD))) {
+			valid_chain = false;
+			break;
+		}
+		if (identity->state == KO_DROP_IDENTITY_RETIRED
+			&& RelFileLocatorEquals(identity->request.base.key.locator, locator)
+			&& identity->request.base.key.system_identifier == ref.claim.identity.system_identifier
+			&& identity->request.base.key.database_incarnation == ref.claim.database_incarnation
+			&& memcmp(identity->request.base.key.storage_uuid, ref.claim.identity.storage_uuid, 16)
+				   == 0
+			&& memcmp(identity->request.base.incarnation, incarnation, 16) == 0)
+			target = identity;
+		link = identity->next;
+	}
+	if (valid_chain && target != NULL)
+		target->space_tombstoned = true;
+	else
+		target = NULL;
+	SpinLockRelease(&ko_state->shared_lock);
+	return target != NULL;
 }
 
 /* The original SI executor reserves before physical work; a native origin
@@ -6020,15 +6142,22 @@ cluster_ko_shared_native_poll_v2(void)
 	}
 	if (selected) {
 		if (!completed) {
-			ClusterKoSharedContext context;
 			uint32 slot = ko_drop_scan - 1;
+			bool local_progress;
 
 			Assert(ko_drop_scan > 0 && ko_drop_scan <= CLUSTER_KO_SHARED_CAPACITY);
-			SpinLockAcquire(&ko_state->shared_lock);
-			context = ko_state->contexts[slot];
-			SpinLockRelease(&ko_state->shared_lock);
-			ko_native_deferred(&context, &ko_drop_report_serial[slot], "DROP_WORK");
-			progress |= ko_drop_work[slot] != NULL && ko_drop_work[slot]->local_scan_progress;
+			local_progress = ko_drop_work[slot] != NULL && ko_drop_work[slot]->local_scan_progress;
+			/* Paginated LOCAL scan progress is healthy continuation, not a
+			 * deferred failure; still report stalls and post-scan failures. */
+			if (!local_progress || ko_drop_work[slot]->local_scan_complete) {
+				ClusterKoSharedContext context;
+
+				SpinLockAcquire(&ko_state->shared_lock);
+				context = ko_state->contexts[slot];
+				SpinLockRelease(&ko_state->shared_lock);
+				ko_native_deferred(&context, &ko_drop_report_serial[slot], "DROP_WORK");
+			}
+			progress |= local_progress;
 		}
 		progress |= completed;
 	} else
@@ -8485,8 +8614,7 @@ ko_native_window_wait(ClusterKoCompletionV2 *owned, ClusterKoNativeContinuation 
 	return ready;
 }
 
-/*
- * Only the original committed backend may consume local discard. Its saved
+/* Only the original committed backend may consume local discard. Its saved
  * typed SPACE preparation has already been matched by the window caller.
  * Author: SqlRush <sqlrush@gmail.com> */
 static bool
@@ -8647,7 +8775,7 @@ ko_native_discard_cut_current(const ClusterKoSharedContext *before, uint64 revis
  * Cursors stay on this stack and cannot survive ERROR or owner handoff. */
 /* One first LOG per reason per instance; every occurrence is counted. Copies
  * from the failed consumer are diagnostic and never feed a retry decision.
- * No subsystem lock is held here. */
+ * No subsystem lock is held here. Spec: AM05, CC observability 2026-10-18. */
 static void
 ko_origin_discard_record(ClusterKoOriginDiscardReason reason, bool wait,
 						 const ClusterKoCompletionV2 *owned, uint8 phase, uint32 cursor,
@@ -9129,8 +9257,7 @@ ko_native_close_same_locked(const ClusterKoCompletionV2 *owned,
 	return identity != NULL && identity->state == KO_DROP_IDENTITY_CLOSING;
 }
 
-/*
- * Consume the original publication, READY, local discard and final SPACE
+/* Consume the original publication, READY, local discard and final SPACE
  * together. No self message, file operation or fabricated buffer-release
  * callback. The active origin remains a separate native AX/result owner.
  * Author: SqlRush <sqlrush@gmail.com> */
@@ -9169,7 +9296,10 @@ ko_native_window_close_v4(ClusterKoCompletionV2 *owned, ClusterKoNativeContinuat
 		ClusterKoSharedContext *entry = &ko_state->contexts[owned->slot];
 		KoDropIdentity *identity = ko_origin_drop_identity_locked(&before);
 
+		/* ko_native_close_same_locked already requires owned->space_observed
+		 * after cluster_space_drop_complete_v4 sync + two-pass readback. */
 		identity->state = KO_DROP_IDENTITY_RETIRED;
+		identity->space_tombstoned = true;
 		entry->complete = true;
 		entry->committed_drain_pending = false;
 		work->context = *entry;
@@ -9292,8 +9422,7 @@ cluster_ko_shared_native_window_v4(const ClusterSpaceDropState *space_drop)
 	}
 }
 
-/*
- * Consume only the original, still-unsent registration. A later execution
+/* Consume only the original, still-unsent registration. A later execution
  * must not allocate another batch or refresh the transaction's identity. */
 static bool
 ko_shared_registration_snapshot_v3(const ClusterKoCompletionV2 *completion,

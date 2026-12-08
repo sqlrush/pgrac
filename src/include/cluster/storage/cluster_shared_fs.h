@@ -372,6 +372,17 @@ struct ClusterSpaceIdentity;
 extern bool cluster_shared_fs_sharedfs_drop_durable(const struct ClusterSpaceIdentity *identity,
 													uint64 mutation_token);
 
+/* Read-only POSIX probe of SPACE block 0 or post-DROP unlinked-empty MAIN
+ * placeholder. Never creates files, writes bytes, or installs buffers.
+ * Returns true on a clean read of 2-block SPACE (*space_present_out = true)
+ * or on confirmed SPACE == ENOENT followed by regular 0-byte MAIN
+ * (*space_present_out = false, *main_empty_regular_out = true). Any other
+ * state or I/O error returns false without ereport(ERROR). */
+extern bool cluster_shared_fs_sharedfs_read_drop_probe(RelFileLocator locator,
+													   char *space_block0_out,
+													   bool *space_present_out,
+													   bool *main_empty_regular_out);
+
 /* Retained physical progress is allocated only inside the original KO work.
  * A successful physical attempt keeps MAIN and grants no reuse authority. */
 struct ClusterKoDropWorkV2;

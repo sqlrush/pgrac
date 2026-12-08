@@ -322,7 +322,7 @@ like(wal_window_dump($node, $rlsn0, $rlsn1), qr/thread: 4/,
 # ============================================================
 is($node->safe_psql('postgres',
 		q{SELECT count(*) FROM pg_cluster_state WHERE category = 'wal_thread'}),
-	'10', 'L13 wal_thread category has exactly 10 keys (spec-4.2 +5 registry)');
+	'22', 'L13 wal_thread category has exactly 22 keys (10 base/registry + 12 writer/observed keys)');
 
 # ============================================================
 # L14: wait events registered.

@@ -2866,6 +2866,7 @@ cl_normal_stop_durable_close(const ClusterPhase1FullStopPlan *plan,
 	}
 	if (published == CLUSTER_CONTROL_ROOT_CAS_CONFLICT
 		|| published == CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE
+		|| published == CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE
 		|| published == CLUSTER_CONTROL_ROOT_ADMISSION_PENDING)
 		return CLUSTER_NORMAL_STOP_PENDING;
 	snprintf(observation->object, sizeof(observation->object), "root_result=%d", (int)published);
@@ -3856,6 +3857,59 @@ cl_normal_stop_trace_closure_proofs(const char *reason)
 			 control_sample && control[node].valid, control_sample ? control[node].generation : 0);
 }
 
+/*
+ * PGRAC: scheduling-only deferral helper for normal-stop pre-poll bounded
+ * reclaim in ENABLE_INJECTION builds.  In production builds without
+ * ENABLE_INJECTION this compiles to a constant false no-op.
+ *
+ * Called under zero LWLocks and outside critical sections:
+ *   - While phase < CLUSTER_NORMAL_STOP_DRAIN (peer front announcement wait),
+ *     an armed cluster-pcm-bg-object-retire-skip defers bounded reclaim so
+ *     dropped entries stay live until the first DRAIN module census.
+ *   - Once phase == CLUSTER_NORMAL_STOP_DRAIN, an armed
+ *     cluster-normal-stop-drain-reclaim-skip (typically :skipn:1) defers
+ *     bounded reclaim a bounded number of times; once skipn exhausts to 0,
+ *     the native cluster_pcm_lock_reclaim_bounded(128, &retired) path takes
+ *     over unchanged and retires every dropped entry.
+ */
+static inline bool
+cl_normal_stop_reclaim_should_skip(uint32 phase)
+{
+#if defined(USE_PGRAC_CLUSTER) && defined(ENABLE_INJECTION) && !defined(USE_CLUSTER_UNIT)
+	if (cluster_injection_armed_count <= 0)
+		return false;
+	if (phase < CLUSTER_NORMAL_STOP_DRAIN) {
+		if (cluster_injection_is_armed("cluster-pcm-bg-object-retire-skip")) {
+			static bool pre_drain_logged = false;
+
+			if (!pre_drain_logged) {
+				pre_drain_logged = true;
+				ereport(LOG, (errmsg("cluster injection skip: "
+									 "cluster-pcm-bg-object-retire-skip "
+									 "deferred normal-stop pre-drain reclaim (phase=%u)",
+									 phase)));
+			}
+			return true;
+		}
+		return false;
+	}
+	if (phase == CLUSTER_NORMAL_STOP_DRAIN) {
+		CLUSTER_INJECTION_POINT("cluster-normal-stop-drain-reclaim-skip");
+		if (cluster_injection_should_skip("cluster-normal-stop-drain-reclaim-skip")) {
+			ereport(LOG, (errmsg("cluster injection skip: "
+								 "cluster-normal-stop-drain-reclaim-skip "
+								 "deferred normal-stop drain reclaim once (phase=%u)",
+								 phase)));
+			return true;
+		}
+	}
+	return false;
+#else
+	(void)phase;
+	return false;
+#endif
+}
+
 /* Wait on the original checkpointer latch and the attempt's existing absolute
  * deadline. LMON's original completed duty and each cleaner's park wake this
  * latch; no sleep timer, renewed budget or second shutdown driver is added. */
@@ -3884,6 +3938,7 @@ cl_normal_stop_checkpoint_run(ClusterPhase1FullStopPlan *plan,
 		ClusterNormalStopPollResult result;
 		uint64 deadline, now;
 		long timeout_ms;
+		uint32 pre_phase;
 		/* Reset BEFORE observing, so a completion between poll and wait
 		 * remains visible. READY is consumed once, never repolled as a new
 		 * checkpoint or a new post-STOPPED nonce. */
@@ -3891,8 +3946,8 @@ cl_normal_stop_checkpoint_run(ClusterPhase1FullStopPlan *plan,
 		cl_normal_stop_trace_peer_acks();
 		cluster_cf_retirement_poll();
 		cluster_lock_owners_service_poll();
-		if (step == 0 && !after_checkpoint
-			&& pg_atomic_read_u32(&cl_normal_stop->phase) < CLUSTER_NORMAL_STOP_CHECKPOINT
+		pre_phase = pg_atomic_read_u32(&cl_normal_stop->phase);
+		if (step == 0 && !after_checkpoint && pre_phase < CLUSTER_NORMAL_STOP_CHECKPOINT
 			&& pg_atomic_read_u32(&cl_normal_stop->service_seal) == 0
 			&& cluster_normal_stop_failure() == CLUSTER_NORMAL_STOP_FAILURE_NONE) {
 			PcmReclaimBatch retired = { 0 };
@@ -3906,7 +3961,9 @@ cl_normal_stop_checkpoint_run(ClusterPhase1FullStopPlan *plan,
 			now = cluster_storage_quorum_now_us();
 			if (now != 0 && deadline != UINT64_MAX && now < deadline) {
 				owner_progress = cluster_ko_shared_native_poll_v2();
-				if (cluster_pcm_lock_reclaim_bounded(128, &retired) && retired.examined_count != 0
+				if (!cl_normal_stop_reclaim_should_skip(pre_phase)
+					&& cluster_pcm_lock_reclaim_bounded(128, &retired)
+					&& retired.examined_count != 0
 					&& (!retired.complete_wrap || retired.retired_count != 0))
 					owner_progress = true;
 				if (owner_progress) {

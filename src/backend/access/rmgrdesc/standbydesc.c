@@ -11,13 +11,8 @@
  *	  src/backend/access/rmgrdesc/standbydesc.c
  *
  *-------------------------------------------------------------------------
- */
-
-/*
- * PGRAC MODIFICATIONS
- * Modified by: SqlRush <sqlrush@gmail.com>
- *
- * Describe the version and batch of committed KO invalidations.
+ 
+ * PGRAC: cluster modifications
  */
 #include "postgres.h"
 

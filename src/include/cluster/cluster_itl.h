@@ -93,9 +93,154 @@ cluster_itl_clear_terminal_lock_refs(Page page, const ClusterItlSlotData *proven
 			|| !TransactionIdEquals(HeapTupleHeaderGetRawXmax(tuple), xid))
 			continue;
 		tuple->t_infomask |= HEAP_XMAX_INVALID;
+		tuple->t_infomask2 &= ~HEAP_CLUSTER_XMAX_CLEANED;
 		changed++;
 	}
 	return changed;
+}
+
+/*
+ * Monotonically advance the page-level cleanout upper-bound SCN.
+ * Caller holds EXCLUSIVE content lock (or owns a detached replay page).
+ */
+static inline void
+cluster_itl_cleanout_upper_scn_advance(Page page, SCN contrib)
+{
+	ClusterItlPageHeader *h;
+
+	if (!PageHasItlCleanoutHeader(page) || !SCN_VALID(contrib))
+		return;
+	h = ClusterPageGetItlHeader(page);
+	if (!SCN_VALID(h->itl_cleanout_upper_scn)
+		|| scn_time_cmp(contrib, h->itl_cleanout_upper_scn) > 0)
+		h->itl_cleanout_upper_scn = contrib;
+}
+
+/*
+ * Mark tuples matching a proven committed transaction as cleaned on a 400B
+ * ITL heap page and advance itl_cleanout_upper_scn monotonically.
+ *
+ * When slot_idx < CLUSTER_ITL_INITRANS_DEFAULT, the proof is anchored on that
+ * ITL slot (must carry ITL_FLAG_COMMITTED, xid == proven_xid, commit_scn ==
+ * proof_scn).  Tuples pointing at slot_idx are always eligible; tuples pointing
+ * at another slot are eligible only when cross_slot_allowed is true.  After a
+ * non-ambiguous scan, sets ITL_SLOT_META_TUPLES_CLEANED in slot->lock_count.
+ *
+ * When slot_idx == CLUSTER_ITL_SLOT_UNALLOCATED, the transaction's slot was
+ * recycled and cross_slot_allowed must be true (caller verified XID origin
+ * derivation).  Legacy 392B pages are left untouched and return 0.
+ *
+ * Spec: spec-3.4c-delayed-cleanout-d5b-commit-scn-yellow-perf-hardening.md
+ */
+static inline uint16
+cluster_itl_cleanout_committed_tuples(Page page, TransactionId proven_xid, SCN proof_scn,
+									  uint8 slot_idx, bool cross_slot_allowed)
+{
+	ClusterItlSlotData *slots;
+	ClusterItlSlotData *proven_slot = NULL;
+	OffsetNumber maxoff;
+	OffsetNumber off;
+	uint16 changed = 0;
+
+	if (page == NULL || !PageHasItlCleanoutHeader(page) || !TransactionIdIsNormal(proven_xid)
+		|| !SCN_VALID(proof_scn))
+		return 0;
+
+	slots = ClusterPageGetItlSlots(page);
+	if (slot_idx != CLUSTER_ITL_SLOT_UNALLOCATED) {
+		if (slot_idx >= CLUSTER_ITL_INITRANS_DEFAULT)
+			return 0;
+		proven_slot = &slots[slot_idx];
+		if (proven_slot->flags != ITL_FLAG_COMMITTED
+			|| !TransactionIdEquals(proven_slot->xid, proven_xid)
+			|| !SCN_VALID(proven_slot->commit_scn) || proven_slot->commit_scn != proof_scn)
+			return 0;
+	} else if (!cross_slot_allowed)
+		return 0;
+
+	/*
+	 * Ambiguity guard:
+	 * - Slot-bound mode (proven_slot != NULL): reject if any other non-FREE,
+	 *   non-marker slot shares the same raw XID.
+	 * - Slot-evicted / bound mode (proven_slot == NULL, cross_slot_allowed
+	 *   verified via striped XID origin): tolerate 0 matching slots (evicted)
+	 *   or at most 1 non-aborted matching slot (the same committed XID's own
+	 *   still-uncleaned slot on this page, without stamping bound SCN into
+	 *   the slot); reject aborted or duplicate-slot contradictions.
+	 */
+	{
+		uint8 same_xid_slots = 0;
+		uint8 i;
+
+		for (i = 0; i < CLUSTER_ITL_INITRANS_DEFAULT; i++) {
+			if (proven_slot != NULL && &slots[i] == proven_slot)
+				continue;
+			if (slots[i].flags == ITL_FLAG_FREE
+				|| slots[i].flags == ITL_FLAG_LOCK_ONLY_XMAX_IS_MULTI)
+				continue;
+			if (TransactionIdEquals(slots[i].xid, proven_xid)) {
+				if (proven_slot != NULL)
+					return 0;
+				if (slots[i].flags == ITL_FLAG_ABORTED
+					|| slots[i].flags == ITL_FLAG_LOCK_ONLY_ABORTED)
+					return 0;
+				same_xid_slots++;
+				if (same_xid_slots > 1)
+					return 0;
+			}
+		}
+	}
+
+	maxoff = PageGetMaxOffsetNumber(page);
+	for (off = FirstOffsetNumber; off <= maxoff; off++) {
+		ItemId item = PageGetItemId(page, off);
+		HeapTupleHeader tuple;
+		uint16 infomask;
+		bool slot_matches;
+		bool tuple_changed = false;
+
+		if (!ItemIdIsNormal(item))
+			continue;
+		Assert(ItemIdGetLength(item) >= SizeofHeapTupleHeader);
+		tuple = (HeapTupleHeader)PageGetItem(page, item);
+		slot_matches = (proven_slot != NULL && tuple->t_itl_slot_idx == slot_idx);
+		if (!slot_matches && !cross_slot_allowed)
+			continue;
+
+		infomask = tuple->t_infomask;
+		if (!HeapTupleHeaderXminFrozen(tuple) && (infomask & HEAP_XMIN_INVALID) == 0
+			&& (tuple->t_infomask2 & HEAP_CLUSTER_XMIN_CLEANED) == 0
+			&& TransactionIdEquals(HeapTupleHeaderGetRawXmin(tuple), proven_xid)) {
+			tuple->t_infomask2 |= HEAP_CLUSTER_XMIN_CLEANED;
+			tuple_changed = true;
+		}
+		if ((infomask & (HEAP_XMAX_INVALID | HEAP_XMAX_IS_MULTI)) == 0
+			&& !HEAP_XMAX_IS_LOCKED_ONLY(infomask)
+			&& (tuple->t_infomask2 & HEAP_CLUSTER_XMAX_CLEANED) == 0
+			&& TransactionIdEquals(HeapTupleHeaderGetRawXmax(tuple), proven_xid)) {
+			tuple->t_infomask2 |= HEAP_CLUSTER_XMAX_CLEANED;
+			tuple_changed = true;
+		}
+		if (tuple_changed)
+			changed++;
+	}
+
+	if (changed > 0)
+		cluster_itl_cleanout_upper_scn_advance(page, proof_scn);
+	if (proven_slot != NULL)
+		proven_slot->lock_count |= ITL_SLOT_META_TUPLES_CLEANED;
+
+	return changed;
+}
+
+static inline uint16
+cluster_itl_cleanout_committed_slot_tuples(Page page, uint8 slot_idx,
+										   const ClusterItlSlotData *slot, bool cross_slot_allowed)
+{
+	if (slot == NULL || slot->flags != ITL_FLAG_COMMITTED || !SCN_VALID(slot->commit_scn))
+		return 0;
+	return cluster_itl_cleanout_committed_tuples(page, slot->xid, slot->commit_scn, slot_idx,
+												 cross_slot_allowed);
 }
 #endif
 

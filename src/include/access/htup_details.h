@@ -371,13 +371,22 @@ ClusterHeapTupleHeaderInitItlSlot(HeapTupleHeader td)
  * information stored in t_infomask2:
  */
 #define HEAP_NATTS_MASK			0x07FF	/* 11 bits for number of attributes */
-/* bits 0x1800 are available */
+#ifdef USE_PGRAC_CLUSTER
+#define HEAP_CLUSTER_XMIN_CLEANED 0x0800 /* xmin committed <= page cleanout upper SCN */
+#define HEAP_CLUSTER_XMAX_CLEANED                                                                  \
+	0x1000 /* non-lock non-multi xmax committed <= page cleanout upper SCN */
+#define HEAP2_CLUSTER_CLEANED_MASK (HEAP_CLUSTER_XMIN_CLEANED | HEAP_CLUSTER_XMAX_CLEANED)
+#endif
 #define HEAP_KEYS_UPDATED		0x2000	/* tuple was updated and key cols
 										 * modified, or tuple deleted */
 #define HEAP_HOT_UPDATED		0x4000	/* tuple was HOT-updated */
 #define HEAP_ONLY_TUPLE			0x8000	/* this is heap-only tuple */
 
+#ifdef USE_PGRAC_CLUSTER
+#define HEAP2_XACT_MASK 0xF800 /* visibility-related bits */
+#else
 #define HEAP2_XACT_MASK			0xE000	/* visibility-related bits */
+#endif
 
 /*
  * HEAP_TUPLE_HAS_MATCH is a temporary flag used during hash joins.  It is
@@ -658,28 +667,19 @@ StaticAssertDecl(MaxOffsetNumber < SpecTokenOffsetNumber,
  */
 #ifdef USE_PGRAC_CLUSTER
 /*
- * PGRAC (stage 1.5, PIVOT A 2026-05-02): heap pages reserve 384 bytes
- * at the page TAIL for the ITL slot array (PG special area, set up by
- * PageInitHeapPage).  Using vanilla MaxHeapTupleSize would cause
- * heap_insert to accept over-sized tuples that pass the check but
- * then PANIC inside the critical section when they don't fit on the
- * page (PANIC: tuple is too big at heapam.c:9854).
- *
- * MaxHeapTupleSize for pgrac heap pages =     (spec-3.10 §v0.5: 384 -> 392)
- *     BLCKSZ - CLUSTER_ITL_SPECIAL_SIZE - MAXALIGN(SizeOfPageHeaderData + sizeof(ItemIdData))
- *   = 8192 - 392 - MAXALIGN(32 + 4)
- *   = 8192 - 392 - 40
- *   = 7760
- *
- * Index pages don't subtract ITL (their special area is btree opaque
- * etc.); MaxHeapTupleSize only governs heap_insert / heap_update.
- * btree's own checks (e.g. BTMaxItemSize) are independent.
+ * New heap insertions reserve CLUSTER_ITL_SPECIAL_SIZE (400B) at page tail:
+ *     BLCKSZ - 400 - MAXALIGN(32 + 4) = 7752 for 8KB pages.
+ * Read and WAL-replay bounds use MaxHeapTupleSizeV1 (392B -> 7760) so legacy
+ * pages carrying maximum-length tuples remain readable without overflow.
  */
 #define MaxHeapTupleSize  \
 	(BLCKSZ - CLUSTER_ITL_SPECIAL_SIZE - \
 	 MAXALIGN(SizeOfPageHeaderData + sizeof(ItemIdData)))
+#define MaxHeapTupleSizeV1                                                                         \
+	(BLCKSZ - CLUSTER_ITL_SPECIAL_SIZE_V1 - MAXALIGN(SizeOfPageHeaderData + sizeof(ItemIdData)))
 #else
 #define MaxHeapTupleSize  (BLCKSZ - MAXALIGN(SizeOfPageHeaderData + sizeof(ItemIdData)))
+#define MaxHeapTupleSizeV1 MaxHeapTupleSize
 #endif
 #define MinHeapTupleSize  MAXALIGN(SizeofHeapTupleHeader)
 
@@ -694,14 +694,13 @@ StaticAssertDecl(MaxOffsetNumber < SpecTokenOffsetNumber,
  * pointers to this anyway, to avoid excessive line-pointer bloat and not
  * require increases in the size of work arrays.
  *
- * PGRAC (stage 1.5; spec-3.10 §v0.5: 384 -> 392): heap pages reserve
- * CLUSTER_ITL_SPECIAL_SIZE bytes at the page tail (special area), so the
- * usable space for tuples + ItemIds is reduced by that amount.
+ * Use CLUSTER_ITL_SPECIAL_SIZE_V1 (392B) so array capacities and read-path
+ * bounds stay large enough for full legacy 392-byte-special heap pages.
  */
 #ifdef USE_PGRAC_CLUSTER
-#define MaxHeapTuplesPerPage	\
-	((int) ((BLCKSZ - CLUSTER_ITL_SPECIAL_SIZE - SizeOfPageHeaderData) / \
-			(MAXALIGN(SizeofHeapTupleHeader) + sizeof(ItemIdData))))
+#define MaxHeapTuplesPerPage                                                                       \
+	((int)((BLCKSZ - CLUSTER_ITL_SPECIAL_SIZE_V1 - SizeOfPageHeaderData)                           \
+		   / (MAXALIGN(SizeofHeapTupleHeader) + sizeof(ItemIdData))))
 #else
 #define MaxHeapTuplesPerPage	\
 	((int) ((BLCKSZ - SizeOfPageHeaderData) / \

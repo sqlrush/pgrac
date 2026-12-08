@@ -210,7 +210,7 @@ SCAN_RULES: Tuple[ScanRule, ...] = (
             "src/backend/cluster/cluster_terminal_ref_census.c",
             "src/backend/cluster/cluster_undo_record.c",
         ),
-        r"\b(?:cluster_ctrc_receipt_(?:prepare_shared|apply_shared|retarget_itl_shared|cancel_shared|discharge_itl_shared)|ctrc_receipt_prepare_shared_internal)\s*\(",
+        r"\b(?:cluster_ctrc_receipt_(?:prepare_shared|apply_shared|retarget_itl_shared|cancel_shared|discharge_itl_shared|discharge_dropped_shared)|ctrc_receipt_prepare_shared_internal)\s*\(",
     ),
     ScanRule(
         "CTRC_CLOSE_WIRE",
@@ -380,15 +380,17 @@ _classify_owners(
     "src/backend/cluster/cluster_terminal_ref_census.c",
     (
         "cluster_ctrc_receipt_cancel_shared",
+        "cluster_ctrc_receipt_discharge_dropped_shared",
         "cluster_ctrc_receipt_discharge_itl_shared",
         "ctrc_cleaner_cancel_successor_receipts",
         "ctrc_cleaner_clean_itl_receipt",
+        "ctrc_cleaner_try_discharge_dropped_receipt",
     ),
     "TERMINAL_PROJECTION_DISCHARGE",
     "ALL_CTRC_REFERENCE_KINDS",
     "ALL_CTRC_TARGET_KINDS",
     "NO_LIVE_SUCCESSOR_REMOVED",
-    "cluster_ctrc_receipt_cancel_shared|cluster_ctrc_receipt_discharge_itl_shared",
+    "cluster_ctrc_receipt_cancel_shared|cluster_ctrc_receipt_discharge_itl_shared|cluster_ctrc_receipt_discharge_dropped_shared",
     "MXA-T23",
 )
 _classify_owners(
@@ -954,7 +956,7 @@ _classify_owners(
 _classify_owners(
     "ITL_STATUS_WRITER",
     "src/backend/cluster/cluster_itl_cleanout.c",
-    ("cluster_itl_cleanout_lazy",),
+    ("cluster_itl_cleanout_lazy", "cluster_itl_cleanout_reader_batch_try"),
     "TERMINAL_PROJECTION_DISCHARGE",
     "CTRC_REF_HEAP_ITL_UBA",
     "CTRC_TARGET_EXACT_ITL_SLOT",

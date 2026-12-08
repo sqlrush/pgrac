@@ -1,22 +1,4 @@
 #!/usr/bin/env perl
-#-------------------------------------------------------------------------
-#
-# 482_pi_superseded_holder_recovery.pl
-#	  Test recovery of a superseded past image on the holder.
-#
-# Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
-# Portions Copyright (c) 1994, Regents of the University of California
-# Portions Copyright (c) 2026, pgrac contributors
-#
-# Author: SqlRush <sqlrush@gmail.com>
-#
-# IDENTIFICATION
-#	  src/test/cluster_tap/t/482_pi_superseded_holder_recovery.pl
-#
-# NOTES
-#	  The restarted holder must retain WAL for outstanding images.
-#
-#-------------------------------------------------------------------------
 use strict;
 use warnings;
 use FindBin;

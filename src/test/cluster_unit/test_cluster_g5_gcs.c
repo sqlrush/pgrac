@@ -1,25 +1,6 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_g5_gcs.c
- *	  Test capacity waits in the legacy global cache service.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_g5_gcs.c
- *
- * NOTES
- *	  Legacy GCS capacity cuts. Run the real requester, per-backend slot
- *	  owner, DATA sharder, staging ring and LMS drain. The deterministic
- *	  scheduler runs the named producer in the original wait and observes
- *	  its broadcast.
- *
- *-------------------------------------------------------------------------
- */
+/* Legacy GCS capacity cuts. Run the real requester, per-backend slot owner,
+ * DATA sharder, staging ring and LMS drain. The deterministic scheduler
+ * runs the named producer in the original wait and observes its broadcast. */
 #ifdef G5_ROUTE_RUNTIME
 #include "test_cluster_g5_gcs.h"
 #else

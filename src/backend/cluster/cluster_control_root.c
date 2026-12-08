@@ -5515,6 +5515,26 @@ checkpoint_v2_input_observe(CheckpointV2Work *work, const ControlFileData *contr
 									   : CLUSTER_CONTROL_ROOT_BAD_RECORD_CRC;
 }
 
+static ClusterControlRootResult
+walr_pin_result_to_control_root(ClusterWalPinResult pin)
+{
+	switch (pin) {
+	case CLUSTER_WAL_PIN_OK:
+		return CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+	case CLUSTER_WAL_PIN_UNAVAILABLE:
+		return CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE;
+	case CLUSTER_WAL_PIN_STALE:
+		return CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	case CLUSTER_WAL_PIN_RELEASE_UNCERTAIN:
+		return CLUSTER_CONTROL_ROOT_RELEASE_UNCERTAIN;
+	case CLUSTER_WAL_PIN_INVALID:
+		return CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
+	case CLUSTER_WAL_PIN_CAPACITY:
+	default:
+		return CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
+	}
+}
+
 /* PGRAC: cleanup uncertainty must not become another publication attempt.
  * Preserve the first hard result and report every later failed action.
  * Author: SqlRush <sqlrush@gmail.com> */
@@ -5528,6 +5548,7 @@ checkpoint_cleanup_result_merge(ClusterControlRootResult primary, ClusterControl
 		return primary;
 	if (cleanup == CLUSTER_CONTROL_ROOT_CAS_CONFLICT
 		|| cleanup == CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE
+		|| cleanup == CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE
 		|| cleanup == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
 		|| cleanup == CLUSTER_CONTROL_ROOT_ADMISSION_PENDING)
 		hard = CLUSTER_CONTROL_ROOT_IO_ERROR;
@@ -5537,6 +5558,7 @@ checkpoint_cleanup_result_merge(ClusterControlRootResult primary, ClusterControl
 					   action, (int)primary, (int)cleanup, (int)hard)));
 	if (primary == CLUSTER_CONTROL_ROOT_OK_PRIMARY || primary == CLUSTER_CONTROL_ROOT_CAS_CONFLICT
 		|| primary == CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE
+		|| primary == CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE
 		|| primary == CLUSTER_CONTROL_ROOT_RECONFIG_WAIT
 		|| primary == CLUSTER_CONTROL_ROOT_ADMISSION_PENDING)
 		return hard;
@@ -6952,8 +6974,7 @@ startup_checkpoint_publish(StartupCheckpointWork *work, const ClusterControlRoot
 		return result;
 	pin = cluster_wal_retention_root_publish_begin_exact(&scan->thread_token, false, &scan->walr);
 	if (pin != CLUSTER_WAL_PIN_OK)
-		return pin == CLUSTER_WAL_PIN_STALE ? CLUSTER_CONTROL_ROOT_STALE_TOKEN
-											: CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
+		return walr_pin_result_to_control_root(pin);
 	result = cluster_wal_claim_v2_read(cluster_wal_threads_dir, &scan->source_ref.claim, &claim);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;
@@ -7396,8 +7417,7 @@ startup_install_publish(StartupInstallWork *work, const ClusterWalStartupImage *
 		return result;
 	pin = cluster_wal_retention_root_publish_begin_exact(&scan->thread_token, false, &scan->walr);
 	if (pin != CLUSTER_WAL_PIN_OK)
-		return pin == CLUSTER_WAL_PIN_STALE ? CLUSTER_CONTROL_ROOT_STALE_TOKEN
-											: CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
+		return walr_pin_result_to_control_root(pin);
 	result = checkpoint_v2_wal_verify(scan, self, &scan->new_view, end);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;
@@ -7686,8 +7706,7 @@ checkpoint_v2_publish_work(CheckpointV2Work *work, const ClusterControlRootIdent
 	walr_result
 		= cluster_wal_retention_root_publish_begin_exact(&work->thread_token, false, &work->walr);
 	if (walr_result != CLUSTER_WAL_PIN_OK)
-		return walr_result == CLUSTER_WAL_PIN_STALE ? CLUSTER_CONTROL_ROOT_STALE_TOKEN
-													: CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
+		return walr_pin_result_to_control_root(walr_result);
 	result = checkpoint_v2_wal_verify(work, self, cf, end);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;
@@ -9469,8 +9488,7 @@ shutdown_v2_observe_work(CheckpointV2Work *work, const ClusterWalSourceRef *expe
 	walr_result
 		= cluster_wal_retention_root_publish_begin_exact(&work->thread_token, false, &work->walr);
 	if (walr_result != CLUSTER_WAL_PIN_OK)
-		return walr_result == CLUSTER_WAL_PIN_STALE ? CLUSTER_CONTROL_ROOT_STALE_TOKEN
-													: CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
+		return walr_pin_result_to_control_root(walr_result);
 	result = checkpoint_v2_wal_verify(work, self, &work->old_view, end);
 	if (result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
 		return result;

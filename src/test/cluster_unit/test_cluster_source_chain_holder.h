@@ -1,24 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_source_chain_holder.h
- *	  Supply a previous reader for source handoff tests.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_source_chain_holder.h
- *
- * NOTES
- *	  The previous S reader has an independent local receipt. Its physical
- *	  send and the next writer's real M->H FORWARD are scheduled
- *	  separately.
- *
- *-------------------------------------------------------------------------
- */
+/* The previous S reader has an independent local receipt. Its physical send
+ * and the next writer's real M->H FORWARD are scheduled separately. */
 static HolderFixture g1_previous;
 static ResourceXIntentSlot g1_previous_ack;
 static ClusterPageWalBindingV1 g1_wal;

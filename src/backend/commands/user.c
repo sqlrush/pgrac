@@ -9,14 +9,8 @@
  * src/backend/commands/user.c
  *
  *-------------------------------------------------------------------------
- */
-
-/*
- * PGRAC MODIFICATIONS
- * Modified by: SqlRush <sqlrush@gmail.com>
- *
- * Check owned storage before DROP OWNED and pass its command context
- * to dependency handling.
+ 
+ * PGRAC: cluster modifications
  */
 #include "postgres.h"
 

@@ -35,7 +35,7 @@
  * Modified by: SqlRush <sqlrush@gmail.com>
  * Account original shutdown-owner waits separately from checkpoint I/O,
  * then begin the existing control tail after checkpoint completion.
- * Spec: spec-5.13-clean-leave-reconfig.md
+ * spec-5.13-clean-leave-reconfig.md
  *
  *-------------------------------------------------------------------------
  */
@@ -355,6 +355,7 @@ cluster_checkpoint_wait_budget_end(void)
 static uint64 startup_sync_active_request;
 static void CheckpointerStartupSyncFinish(bool success);
 static void CheckpointerStartupSyncPoll(void);
+static void CheckpointerYieldCleanup(MemoryContext checkpointer_context);
 #endif
 
 /* interval for calling AbsorbSyncRequests in CheckpointWriteDelay */
@@ -395,6 +396,47 @@ static void UpdateSharedMemoryConfig(void);
 /* Signal handlers */
 static void ReqCheckpointHandler(SIGNAL_ARGS);
 
+
+#ifdef USE_PGRAC_CLUSTER
+/*
+ * Clean up after an online checkpoint yields to normal shutdown without
+ * raising an ERROR or sleeping on the error-backoff path.
+ */
+static void
+CheckpointerYieldCleanup(MemoryContext checkpointer_context)
+{
+	HOLD_INTERRUPTS();
+
+	LWLockReleaseAll();
+	ConditionVariableCancelSleep();
+	pgstat_report_wait_end();
+	UnlockBuffers();
+	ReleaseAuxProcessResources(false);
+	AtEOXact_Buffers(false);
+	AtEOXact_SMgr();
+	AtEOXact_Files(false);
+	AtEOXact_HashTables(false);
+
+	/* Notify any waiting checkpoint requester that this online round yielded. */
+	if (ckpt_active) {
+		SpinLockAcquire(&CheckpointerShmem->ckpt_lck);
+		CheckpointerShmem->ckpt_failed++;
+		CheckpointerShmem->ckpt_done = CheckpointerShmem->ckpt_started;
+		SpinLockRelease(&CheckpointerShmem->ckpt_lck);
+
+		ConditionVariableBroadcast(&CheckpointerShmem->done_cv);
+
+		ckpt_active = false;
+	}
+
+	MemoryContextSwitchTo(checkpointer_context);
+	MemoryContextResetAndDeleteChildren(checkpointer_context);
+
+	RESUME_INTERRUPTS();
+
+	smgrcloseall();
+}
+#endif
 
 /*
  * Main entry point for checkpointer process
@@ -709,7 +751,16 @@ CheckpointerMain(void)
 			 */
 			if (!do_restartpoint)
 			{
+#ifdef USE_PGRAC_CLUSTER
+				if (!CreateCheckPoint(flags)) {
+					CheckpointerYieldCleanup(checkpointer_context);
+					last_checkpoint_time = now;
+					HandleCheckpointerInterrupts();
+					continue;
+				}
+#else
 				CreateCheckPoint(flags);
+#endif
 				ckpt_performed = true;
 			}
 			else
@@ -964,6 +1015,7 @@ HandleCheckpointerInterrupts(void)
 			if (cluster_wal_thread_current_v2_ref(&ref)) {
 				ClusterCfAttemptObservation waiting = { 0 };
 				bool wait_logged = false;
+				bool walr_wait_logged = false;
 				for (;;) {
 					ClusterWalSourceRef current;
 					ClusterCfAttemptObservation observed;
@@ -1029,6 +1081,19 @@ HandleCheckpointerInterrupts(void)
 											   (int)observed.mode, observed.request_id, observed.request_epoch,
 											   observed.control_owner_id, (int)observed.owner_state_at_return,
 											   (int)observed.result, (int)observed.source, remaining)));
+							}
+						} else if (result == CLUSTER_CONTROL_ROOT_WALR_UNAVAILABLE) {
+							if (!walr_wait_logged) {
+								walr_wait_logged = true;
+								ereport(
+									LOG,
+									(errmsg(
+										 "WAL retention wait continues under its original owner"),
+									 errdetail("PGRAC_FAMILY=WALR_WAIT consumer=checkpointer "
+											   "operation=stopped result=%d epoch=" UINT64_FORMAT
+											   " remaining_us=" UINT64_FORMAT,
+											   (int)result, phase1_full_stop_plan.epoch,
+											   remaining)));
 							}
 						} else if (result != CLUSTER_CONTROL_ROOT_CAS_CONFLICT
 								   && result != CLUSTER_CONTROL_ROOT_ADMISSION_PENDING) {

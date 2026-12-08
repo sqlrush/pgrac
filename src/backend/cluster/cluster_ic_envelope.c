@@ -72,8 +72,9 @@ StaticAssertDecl(offsetof(ClusterICEnvelope, payload_length) == 28,
  * Public API.
  * ============================================================ */
 
-uint32
-cluster_ic_envelope_compute_crc(const ClusterICEnvelope *env, const void *payload)
+static uint32
+envelope_compute_crc_two_part(const ClusterICEnvelope *env, const void *part1, uint32 part1_len,
+							  const void *part2, uint32 part2_len)
 {
 	pg_crc32c crc;
 	const uint8 *env_bytes = (const uint8 *)env;
@@ -83,7 +84,8 @@ cluster_ic_envelope_compute_crc(const ClusterICEnvelope *env, const void *payloa
 
 	/*
 	 * CRC coverage = envelope[0..32] (the 32 bytes preceding the
-	 * payload_crc32c field at offset 32) + payload[0..payload_length].
+	 * payload_crc32c field at offset 32) + part1[0..part1_len] +
+	 * part2[0..part2_len].
 	 *
 	 * Per spec-2.3 §3.3 + Q3 boundary clarification: even with
 	 * payload_length == 0, the envelope header has multi-byte content
@@ -93,11 +95,20 @@ cluster_ic_envelope_compute_crc(const ClusterICEnvelope *env, const void *payloa
 	 */
 	INIT_CRC32C(crc);
 	COMP_CRC32C(crc, env_bytes, crc_offset);
-	if (env->payload_length > 0 && payload != NULL)
-		COMP_CRC32C(crc, payload, env->payload_length);
+	if (part1_len > 0 && part1 != NULL)
+		COMP_CRC32C(crc, part1, part1_len);
+	if (part2_len > 0 && part2 != NULL)
+		COMP_CRC32C(crc, part2, part2_len);
 	FIN_CRC32C(crc);
 
 	return (uint32)crc;
+}
+
+uint32
+cluster_ic_envelope_compute_crc(const ClusterICEnvelope *env, const void *payload)
+{
+	Assert(env != NULL);
+	return envelope_compute_crc_two_part(env, payload, env->payload_length, NULL, 0);
 }
 
 bool
@@ -149,9 +160,13 @@ cluster_ic_envelope_build(ClusterICEnvelope *out_env, uint8 msg_type, uint32 sou
 }
 
 ClusterICEnvelopeVerifyResult
-cluster_ic_envelope_verify(const ClusterICEnvelope *env, const void *payload, uint32 payload_len,
-						   uint32 self_node_id, int32 peer_id)
+cluster_ic_envelope_verify_two_part(const ClusterICEnvelope *env, const void *part1,
+									uint32 part1_len, const void *part2, uint32 part2_len,
+									uint32 self_node_id, int32 peer_id, bool *out_crc_failed)
 {
+	if (out_crc_failed != NULL)
+		*out_crc_failed = false;
+
 	if (env == NULL)
 		return CLUSTER_IC_ENVELOPE_PEER_FAILURE;
 
@@ -179,16 +194,24 @@ cluster_ic_envelope_verify(const ClusterICEnvelope *env, const void *payload, ui
 		return CLUSTER_IC_ENVELOPE_PEER_FAILURE;
 
 	/* Step 5: payload_length + buf-NULL contract (spec-2.3 v1.0.1 F3 L70). */
-	if (env->payload_length > PGRAC_IC_PAYLOAD_MAX)
-		return CLUSTER_IC_ENVELOPE_PEER_FAILURE;
-	if (env->payload_length != payload_len)
-		return CLUSTER_IC_ENVELOPE_PEER_FAILURE;
-	if (env->payload_length > 0 && payload == NULL)
-		return CLUSTER_IC_ENVELOPE_PEER_FAILURE;
+	{
+		uint64 total_len = (uint64)part1_len + (uint64)part2_len;
+
+		if (env->payload_length > PGRAC_IC_PAYLOAD_MAX || total_len > PGRAC_IC_PAYLOAD_MAX)
+			return CLUSTER_IC_ENVELOPE_PEER_FAILURE;
+		if (env->payload_length != (uint32)total_len)
+			return CLUSTER_IC_ENVELOPE_PEER_FAILURE;
+		if ((part1_len > 0 && part1 == NULL) || (part2_len > 0 && part2 == NULL))
+			return CLUSTER_IC_ENVELOPE_PEER_FAILURE;
+	}
 
 	/* Step 6: CRC. */
-	if (env->payload_crc32c != cluster_ic_envelope_compute_crc(env, payload))
+	if (env->payload_crc32c
+		!= envelope_compute_crc_two_part(env, part1, part1_len, part2, part2_len)) {
+		if (out_crc_failed != NULL)
+			*out_crc_failed = true;
 		return CLUSTER_IC_ENVELOPE_PEER_FAILURE;
+	}
 
 	/*
 	 * Step 7: spec-2.4 D4 epoch enforce.  Stale epoch = DROP_NO_CLOSE
@@ -269,6 +292,14 @@ cluster_ic_envelope_verify(const ClusterICEnvelope *env, const void *payload, ui
 	}
 
 	return CLUSTER_IC_ENVELOPE_OK;
+}
+
+ClusterICEnvelopeVerifyResult
+cluster_ic_envelope_verify(const ClusterICEnvelope *env, const void *payload, uint32 payload_len,
+						   uint32 self_node_id, int32 peer_id)
+{
+	return cluster_ic_envelope_verify_two_part(env, payload, payload_len, NULL, 0, self_node_id,
+											   peer_id, NULL);
 }
 
 /*

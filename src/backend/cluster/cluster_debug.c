@@ -192,6 +192,21 @@ emit_row(ReturnSetInfo *rsinfo, const char *category, const char *key, const cha
 	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 }
 
+#ifndef USE_ASSERT_CHECKING
+static void
+emit_row_null(ReturnSetInfo *rsinfo, const char *category, const char *key)
+{
+	Datum values[3];
+	bool nulls[3] = { false, false, true };
+
+	values[0] = CStringGetTextDatum(category);
+	values[1] = CStringGetTextDatum(key);
+	values[2] = (Datum)0;
+
+	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+}
+#endif
+
 
 /* ============================================================
  * Value-formatting helpers.
@@ -2102,6 +2117,8 @@ dump_pcm(ReturnSetInfo *rsinfo)
 			 fmt_uint64(protocol_debt.evicting_entry_count));
 	emit_row(rsinfo, "pcm", "resource_x_invalid_debt_count",
 			 fmt_uint64(protocol_debt.invalid_entry_count));
+	emit_row(rsinfo, "pcm", "resource_x_retire_pending_count",
+			 fmt_uint64(protocol_debt.retire_pending_entry_count));
 	{
 		PcmNormalStopRefusalV1 f;
 		if (cluster_pcm_normal_stop_first_refusal_v1(&f)) {
@@ -2896,8 +2913,12 @@ dump_gcs(ReturnSetInfo *rsinfo)
 			 fmt_int64((int64)cluster_tt_status_get_evict_count()));
 	emit_row(rsinfo, "tt_status", "flush_count",
 			 fmt_int64((int64)cluster_tt_status_get_flush_count()));
+#ifdef USE_ASSERT_CHECKING
 	emit_row(rsinfo, "tt_status", "self_consumer_hit_count",
 			 fmt_int64((int64)cluster_tt_status_get_self_consumer_hit_count()));
+#else
+	emit_row_null(rsinfo, "tt_status", "self_consumer_hit_count");
+#endif
 	emit_row(rsinfo, "tt_status", "evict_fail_count",
 			 fmt_int64((int64)cluster_tt_status_get_evict_fail_count()));
 

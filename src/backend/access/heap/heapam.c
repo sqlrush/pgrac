@@ -95,6 +95,7 @@
 #include "cluster/cluster_mode.h"		/* cluster_storage_mode_enabled / cluster_peer_mode_enabled */
 #include "cluster/cluster_guc.h"		/* cluster_enabled */
 #include "cluster/cluster_itl.h"		/* alloc_or_reuse_slot / stamp_active */
+#include "cluster/cluster_itl_cleanout.h"	   /* reader batch cleanout */
 #include "cluster/cluster_multixact_current.h" /* current-DML authority */
 #include "cluster/cluster_multixact_current_stats.h" /* authority counters */
 #include "cluster/cluster_mxid_stripe.h" /* derived-own guard for local pg_multixact decode */
@@ -210,6 +211,7 @@ typedef struct ClusterHeapItlTerminalCensus
 	uint8 attempted_mask;
 	uint8 terminal_mask;
 	uint8 terminal_count;
+	uint8 cross_slot_cleanout_mask;
 } ClusterHeapItlTerminalCensus;
 
 typedef enum ClusterHeapItlCensusCaptureResult
@@ -650,6 +652,7 @@ typedef struct ClusterHeapPreparedUndoTargetPlan
 {
 	bool valid;
 	bool lock_only;
+	bool has_space_identity;
 	uint8 target_ordinal;
 	uint8 slot_index;
 	uint16 payload_len;
@@ -657,6 +660,7 @@ typedef struct ClusterHeapPreparedUndoTargetPlan
 	TransactionId xid;
 	SCN write_scn;
 	UBA planned_uba;
+	ClusterSpaceIdentity space_identity;
 	ClusterHeapDmlAuthorityGuard guard;
 	ClusterCtrcTargetV1 final_target;
 	UndoItlHistoryEntry history;
@@ -675,6 +679,8 @@ typedef struct ClusterCurrentMxStampPlan
 {
 	bool active;
 	bool apply_started;
+	bool has_space_identity;
+	ClusterSpaceIdentity space_identity;
 	ClusterCurrentMxHeapPublishStage stage;
 	ClusterHeapDmlAuthorityGuard authority_guard;
 	ClusterCtrcTargetV1 pending_target;
@@ -892,8 +898,8 @@ cluster_heap_dml_authority_guard_mismatch(
 		mismatch |= UINT32_C(1) << 18;
 	if (ItemIdGetLength(lp) != guard->tuple_len)
 		mismatch |= UINT32_C(1) << 19;
-	else if (memcmp(PageGetItem(page, lp), guard->tuple_header,
-					SizeofHeapTupleHeader) != 0)
+	else if (!cluster_heap_tuple_header_cleanout_equivalent(
+				 page, guard->tuple_header, PageGetItem(page, lp), HEAP_CLUSTER_XMIN_CLEANED))
 		mismatch |= UINT32_C(1) << 20;
 	return mismatch;
 }
@@ -942,9 +948,44 @@ cluster_heap_ctrc_capture_predecessor_page_version(
 
 
 static bool
+cluster_heap_ctrc_bind_space_incarnation(
+	Relation relation, const ClusterHeapDmlAuthorityGuard *guard,
+	const ClusterSpaceIdentity *space_identity, ClusterCtrcTargetV1 *target)
+{
+	if (cluster_shared_config && RelationIsPermanent(relation)
+		&& cluster_smgr_which_for(relation->rd_locator, InvalidBackendId) == 1)
+	{
+		bool all_zero = true;
+		size_t i;
+
+		if (space_identity == NULL
+			|| !RelFileLocatorEquals(space_identity->key.locator, relation->rd_locator)
+			|| space_identity->key.locator.spcOid != guard->pcm.tag.spcOid
+			|| space_identity->key.locator.dbOid != guard->pcm.tag.dbOid
+			|| space_identity->key.locator.relNumber != guard->pcm.tag.relNumber)
+			return false;
+		for (i = 0; i < sizeof(space_identity->incarnation); i++)
+		{
+			if (space_identity->incarnation[i] != 0)
+			{
+				all_zero = false;
+				break;
+			}
+		}
+		if (all_zero)
+			return false;
+		memcpy(target->space_incarnation, space_identity->incarnation,
+			   sizeof(target->space_incarnation));
+	}
+	return true;
+}
+
+
+static bool
 cluster_heap_ctrc_pending_itl_target(
 	Relation relation, Buffer buffer, const ClusterHeapDmlAuthorityGuard *guard,
-	uint8 page_operation_kind, ClusterCtrcTargetV1 *target)
+	uint8 page_operation_kind, const ClusterSpaceIdentity *space_identity,
+	ClusterCtrcTargetV1 *target)
 {
 	Page page;
 
@@ -965,6 +1006,8 @@ cluster_heap_ctrc_pending_itl_target(
 	target->rel_number = guard->pcm.tag.relNumber;
 	target->fork_number = guard->pcm.tag.forkNum;
 	target->block_number = guard->pcm.tag.blockNum;
+	if (!cluster_heap_ctrc_bind_space_incarnation(relation, guard, space_identity, target))
+		return false;
 	if (!cluster_heap_ctrc_capture_predecessor_page_version(page, target))
 		return false;
 	target->publication_own_generation = guard->pcm.generation;
@@ -1042,7 +1085,7 @@ cluster_heap_ctrc_stage_reusable_itl_receipt(
 static bool
 cluster_heap_ctrc_pending_offnum_target(
 	Relation relation, Buffer buffer, const ClusterHeapDmlAuthorityGuard *guard,
-	ClusterCtrcTargetV1 *target)
+	const ClusterSpaceIdentity *space_identity, ClusterCtrcTargetV1 *target)
 {
 	Page page;
 
@@ -1062,6 +1105,8 @@ cluster_heap_ctrc_pending_offnum_target(
 	target->rel_number = guard->pcm.tag.relNumber;
 	target->fork_number = guard->pcm.tag.forkNum;
 	target->block_number = guard->pcm.tag.blockNum;
+	if (!cluster_heap_ctrc_bind_space_incarnation(relation, guard, space_identity, target))
+		return false;
 	if (!cluster_heap_ctrc_capture_predecessor_page_version(page, target))
 		return false;
 	target->publication_own_generation = guard->pcm.generation;
@@ -1110,6 +1155,8 @@ cluster_heap_ctrc_final_itl_target(
 		? ITL_FLAG_LOCK_ONLY_ACTIVE : ITL_FLAG_ACTIVE;
 	if (lock_only)
 		successor.lock_count = 0;
+	else
+		successor.lock_count &= (uint16)~ITL_SLOT_META_TUPLES_CLEANED;
 	successor.undo_segment_head = *planned_uba;
 	successor.commit_scn = InvalidScn;
 	successor.write_scn = write_scn;
@@ -1356,6 +1403,13 @@ cluster_heap_itl_resolve_census(ClusterHeapItlTerminalCensus *census, bool capac
 				 || census->outcomes[i] == CLUSTER_TX_ABORTED) {
 			census->terminal_mask |= CLUSTER_HEAP_ITL_SLOT_BIT(i);
 			census->terminal_count++;
+			if (census->outcomes[i] == CLUSTER_TX_COMMITTED) {
+				int proven_origin = uba_origin_node_id(census->slots[i].undo_segment_head);
+
+				if (proven_origin >= 0
+					&& cluster_xid_origin_slot(census->slots[i].xid) == proven_origin)
+					census->cross_slot_cleanout_mask |= CLUSTER_HEAP_ITL_SLOT_BIT(i);
+			}
 		} else if (census->outcomes[i] != CLUSTER_TX_IN_PROGRESS)
 			census->outcomes[i] = CLUSTER_TX_UNKNOWN;
 	}
@@ -1446,6 +1500,10 @@ cluster_heap_itl_apply_terminal_census(
 		slot->commit_scn = census->outcomes[i] == CLUSTER_TX_COMMITTED
 			? census->resolutions[i].commit_scn : InvalidScn;
 		slot->flags = terminal_flags[i];
+		if (slot->flags == ITL_FLAG_COMMITTED)
+			(void)cluster_itl_cleanout_committed_slot_tuples(
+				BufferGetPage(buffer), i, slot,
+				(census->cross_slot_cleanout_mask & CLUSTER_HEAP_ITL_SLOT_BIT(i)) != 0);
 		if (ITL_FLAG_IS_LOCK_ONLY_COMPLETED(slot->flags))
 			tuple_refs_changed
 				|= cluster_itl_clear_terminal_lock_refs(BufferGetPage(buffer), slot) != 0;
@@ -2179,7 +2237,8 @@ cluster_heap_itl_prepare_prepared_undo(Relation relation, Buffer buffer, HeapTup
 									   ClusterUndoRecordPrepareReceipt *receipt, uint16 payload_len,
 									   bool *targets_invalidated, const char **refusal_reason,
 									   uint64 *capacity_wait_deadline_us, bool *content_unlocked,
-									   ClusterHeapItlRetry *retry)
+									   ClusterHeapItlRetry *retry,
+									   const ClusterSpaceIdentity *space_identity)
 {
 	ClusterHeapItlRetryReason retry_reason = HEAP_ITL_RETRY_NONE;
 	ClusterHeapItlCapacityResult capacity_result;
@@ -2255,7 +2314,7 @@ cluster_heap_itl_prepare_prepared_undo(Relation relation, Buffer buffer, HeapTup
 		goto refused;
 	}
 	if (!cluster_heap_ctrc_pending_itl_target(relation, buffer, &dml_guard,
-			receipt->record_type, &pending_target)) {
+			receipt->record_type, space_identity, &pending_target)) {
 		reason = "PENDING_TARGET_INVALID";
 		goto refused;
 	}
@@ -2359,6 +2418,7 @@ cluster_heap_itl_plan_prepared_undo_target(
 	Relation relation, Buffer buffer, HeapTuple tuple, TransactionId xid,
 	bool lock_only, bool allow_lock_handoff, ClusterUndoRecordPrepareReceipt *receipt,
 	uint8 target_ordinal, void *payload, uint16 payload_len,
+	const ClusterSpaceIdentity *space_identity,
 	ClusterHeapPreparedUndoTargetPlan *plan)
 {
 	ClusterCtrcTargetV1 pending_target;
@@ -2373,7 +2433,7 @@ cluster_heap_itl_plan_prepared_undo_target(
 			buffer, tuple, &plan->guard)
 		|| !cluster_undo_record_prepared_recheck(receipt, payload_len)
 		|| !cluster_heap_ctrc_pending_itl_target(relation, buffer,
-			&plan->guard, receipt->record_type, &pending_target)
+			&plan->guard, receipt->record_type, space_identity, &pending_target)
 		|| !cluster_undo_record_ctrc_pending_matches(
 			receipt, target_ordinal, &pending_target))
 		return receipt->ctrc_applied_mask == 0
@@ -2409,6 +2469,11 @@ cluster_heap_itl_plan_prepared_undo_target(
 		return CLUSTER_HEAP_PREPARED_UNDO_REFUSED;
 	plan->valid = true;
 	plan->lock_only = lock_only;
+	if (space_identity != NULL)
+	{
+		plan->has_space_identity = true;
+		plan->space_identity = *space_identity;
+	}
 	plan->target_ordinal = target_ordinal;
 	plan->payload_len = payload_len;
 	plan->buffer = buffer;
@@ -2433,7 +2498,9 @@ cluster_heap_itl_prepared_undo_target_recheck(
 		|| !cluster_undo_record_prepared_recheck(receipt, plan->payload_len)
 		|| !cluster_undo_record_history_matches(receipt, plan->target_ordinal, &plan->history)
 		|| !cluster_heap_ctrc_pending_itl_target(relation, plan->buffer,
-			&plan->guard, receipt->record_type, &pending_target)
+			&plan->guard, receipt->record_type,
+			plan->has_space_identity ? &plan->space_identity : NULL,
+			&pending_target)
 		|| !cluster_undo_record_ctrc_pending_matches(
 			receipt, plan->target_ordinal, &pending_target)
 		|| !cluster_heap_ctrc_final_itl_target(
@@ -2578,18 +2645,27 @@ cluster_heap_test_itl_last_census_stats(
 	*terminal_count = cluster_heap_test_itl_last_terminal_count;
 }
 
-bool
-cluster_heap_test_dml_authority_guard_recheck_with_hook(
-	Buffer buffer, HeapTuple tuple,
-	ClusterHeapDmlAuthorityGuardTestHook hook, void *hook_arg)
+uint32
+cluster_heap_test_dml_authority_guard_mismatch_with_hook(Buffer buffer, HeapTuple tuple,
+														 ClusterHeapDmlAuthorityGuardTestHook hook,
+														 void *hook_arg)
 {
 	ClusterHeapDmlAuthorityGuard guard;
 
 	if (!cluster_heap_dml_authority_guard_capture(buffer, tuple, &guard))
-		return false;
+		return UINT32_C(1) << 0;
 	if (hook != NULL)
 		hook(buffer, tuple, hook_arg);
-	return cluster_heap_dml_authority_guard_recheck(buffer, &guard);
+	return cluster_heap_dml_authority_guard_mismatch(buffer, &guard);
+}
+
+bool
+cluster_heap_test_dml_authority_guard_recheck_with_hook(Buffer buffer, HeapTuple tuple,
+														ClusterHeapDmlAuthorityGuardTestHook hook,
+														void *hook_arg)
+{
+	return cluster_heap_test_dml_authority_guard_mismatch_with_hook(buffer, tuple, hook, hook_arg)
+		   == 0;
 }
 
 bool
@@ -3140,40 +3216,90 @@ heapgetpage(TableScanDesc sscan, BlockNumber block)
 	all_visible = !cluster_heap_maintenance_restricted(scan->rs_base.rs_rd) &&
 		PageIsAllVisible(page) && !snapshot->takenDuringRecovery;
 
-	for (lineoff = FirstOffsetNumber; lineoff <= lines; lineoff++)
+#ifdef USE_PGRAC_CLUSTER
 	{
-		ItemId		lpp = PageGetItemId(page, lineoff);
-		HeapTupleData loctup;
-		bool		valid;
+		ClusterPageCleanoutBatch cleanout_batch;
+		volatile bool collect_cleanout
+			= !all_visible && !RecoveryInProgress() && snapshot != NULL
+			  && snapshot->snapshot_type == SNAPSHOT_MVCC
+			  && snapshot->cluster_source == (uint8)SNAPSHOT_SOURCE_CLUSTER
+			  && SCN_VALID(snapshot->read_scn) && PageHasItlCleanoutHeader(page);
+		volatile bool has_cleanout_batch = false;
 
-		if (!ItemIdIsNormal(lpp))
-			continue;
+		if (collect_cleanout)
+			cluster_itl_cleanout_batch_begin(buffer, PageGetLSN(page),
+											 ((PageHeader)page)->pd_block_scn, snapshot->read_scn);
+		PG_TRY();
+		{
+#endif
 
-		loctup.t_tableOid = RelationGetRelid(scan->rs_base.rs_rd);
-		loctup.t_data = (HeapTupleHeader) PageGetItem(page, lpp);
-		loctup.t_len = ItemIdGetLength(lpp);
-		ItemPointerSet(&(loctup.t_self), block, lineoff);
+			for (lineoff = FirstOffsetNumber; lineoff <= lines; lineoff++) {
+				ItemId lpp = PageGetItemId(page, lineoff);
+				HeapTupleData loctup;
+				bool valid;
 
-		if (all_visible)
-			valid = true;
-		else
-			valid = HeapTupleSatisfiesVisibility(&loctup, snapshot, buffer);
+				if (!ItemIdIsNormal(lpp))
+					continue;
 
-		HeapCheckForSerializableConflictOut(valid, scan->rs_base.rs_rd,
-											&loctup, buffer, snapshot);
+				loctup.t_tableOid = RelationGetRelid(scan->rs_base.rs_rd);
+				loctup.t_data = (HeapTupleHeader)PageGetItem(page, lpp);
+				loctup.t_len = ItemIdGetLength(lpp);
+				ItemPointerSet(&(loctup.t_self), block, lineoff);
 
-		if (valid)
-			scan->rs_vistuples[ntup++] = lineoff;
-	}
+				if (all_visible)
+					valid = true;
+				else
+					valid = HeapTupleSatisfiesVisibility(&loctup, snapshot, buffer);
+
+				HeapCheckForSerializableConflictOut(valid, scan->rs_base.rs_rd, &loctup, buffer,
+													snapshot);
+
+				if (valid)
+					scan->rs_vistuples[ntup++] = lineoff;
+			}
 
 #ifdef USE_PGRAC_CLUSTER
 	/* The visible offsets and their bytes belong to the same observation. */
 	cluster_heap_scan_capture_page(scan);
-#endif
-	LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
-
+	if (collect_cleanout) {
+		has_cleanout_batch = cluster_itl_cleanout_batch_end(&cleanout_batch);
+		collect_cleanout = false;
+	}
 	Assert(ntup <= MaxHeapTuplesPerPage);
 	scan->rs_ntuples = ntup;
+		}
+		PG_FINALLY();
+		{
+			if (collect_cleanout)
+				cluster_itl_cleanout_batch_reset();
+		}
+		PG_END_TRY();
+#endif
+	LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+#ifdef USE_PGRAC_CLUSTER
+	if (has_cleanout_batch) {
+		/*
+			 * Warm the backend-local SPACE identity cache before attempting
+			 * conditional exclusive cleanout only when this buffer already
+			 * permits local X writes (never sends PCM messages on S).
+			 */
+		if (cluster_shared_config && !RecoveryInProgress() && !BufferIsLocal(buffer)
+			&& BufferIsPermanent(buffer) && RelationIsPermanent(scan->rs_base.rs_rd)
+			&& RelationNeedsWAL(scan->rs_base.rs_rd)
+			&& cluster_smgr_which_for(scan->rs_base.rs_rd->rd_locator, InvalidBackendId) == 1
+			&& cluster_bufmgr_pcm_x_content_holder_write_permitted(
+				GetBufferDescriptor(buffer - 1))) {
+			ClusterSpaceIdentity space_identity;
+
+			(void)cluster_space_relation_get_identity(scan->rs_base.rs_rd, &space_identity);
+		}
+		(void)cluster_itl_cleanout_reader_batch_try(buffer, &cleanout_batch);
+	}
+	}
+#else
+	Assert(ntup <= MaxHeapTuplesPerPage);
+	scan->rs_ntuples = ntup;
+#endif
 }
 
 /*
@@ -5039,12 +5165,9 @@ heap_hot_r4_scratch_page_valid(Page page)
 	header = (PageHeader) page;
 	if (PageIsNew(page) || PageGetPageSize(page) != BLCKSZ
 		|| PageGetPageLayoutVersion(page) != PG_PAGE_LAYOUT_VERSION
-		|| header->pd_lower < SizeOfPageHeaderData
-		|| header->pd_lower > header->pd_upper
-		|| header->pd_upper > header->pd_special
-		|| header->pd_special > BLCKSZ
-		|| !PageHasItl(page)
-		|| PageGetSpecialSize(page) < CLUSTER_ITL_SPECIAL_SIZE)
+		|| header->pd_lower < SizeOfPageHeaderData || header->pd_lower > header->pd_upper
+		|| header->pd_upper > header->pd_special || header->pd_special > BLCKSZ || !PageHasItl(page)
+		|| PageGetSpecialSize(page) < CLUSTER_ITL_SPECIAL_SIZE_V1)
 		return false;
 
 	maxoff = PageGetMaxOffsetNumber(page);
@@ -5171,6 +5294,29 @@ heap_hot_r4_updated_xmin_needs_full(Page page, HeapTuple tuple,
 	if (HeapTupleHeaderXminFrozen(tuple->t_data)
 		&& (tuple->t_data->t_infomask & HEAP_XMAX_INVALID) != 0)
 		return false;
+
+	if (!RecoveryInProgress()
+#ifdef ENABLE_INJECTION
+		&& !cluster_test_force_visibility_cluster_path
+#endif
+		&& PageHasItlCleanoutHeader(page)) {
+		SCN upper_scn = ClusterPageGetItlCleanoutUpperScn(page);
+
+		if (cluster_visibility_decide_by_scn(upper_scn, snapshot->read_scn)
+			== CLUSTER_VISIBILITY_VISIBLE) {
+			uint16 imask = tuple->t_data->t_infomask;
+			uint16 imask2 = tuple->t_data->t_infomask2;
+
+			if ((imask2 & HEAP_CLUSTER_XMIN_CLEANED) != 0 && (imask & HEAP_XMAX_INVALID) != 0
+				&& ((imask & HEAP_XMAX_IS_MULTI) != 0 || HEAP_XMAX_IS_LOCKED_ONLY(imask)
+					|| !cluster_xid_provably_foreign(HeapTupleHeaderGetRawXmax(tuple->t_data))))
+				return false;
+			if ((imask2 & HEAP_CLUSTER_XMAX_CLEANED) != 0
+				&& (imask & (HEAP_XMAX_INVALID | HEAP_XMAX_IS_MULTI)) == 0
+				&& !HEAP_XMAX_IS_LOCKED_ONLY(imask))
+				return false;
+		}
+	}
 
 	raw_xmin = HeapTupleHeaderGetRawXmin(tuple->t_data);
 	itl_index = tuple->t_data->t_itl_slot_idx;
@@ -6555,7 +6701,8 @@ cluster_heap_insert_retry:
 
 			undo_result = cluster_heap_itl_prepare_prepared_undo(
 				relation, buffer, NULL, canonical_xid, false, &undo_receipt,
-				sizeof(UndoInsertPayload), &targets_invalidated, NULL, NULL, NULL, NULL);
+				sizeof(UndoInsertPayload), &targets_invalidated, NULL, NULL, NULL, NULL,
+				cluster_page_versioned ? &cluster_page_identity : NULL);
 			if (undo_result
 				== CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED)
 			{
@@ -6695,6 +6842,7 @@ cluster_heap_insert_retry:
 					undo_plan_result = cluster_heap_itl_plan_prepared_undo_target(
 						relation, buffer, NULL, canonical_xid, false, false,
 						&undo_receipt, 0, &undo_payload, sizeof(undo_payload),
+						cluster_page_versioned ? &cluster_page_identity : NULL,
 						&undo_plan);
 				if (undo_plan_result == CLUSTER_HEAP_PREPARED_UNDO_READY)
 				{
@@ -7793,6 +7941,20 @@ typedef enum ClusterCurrentMxStampKind
 	CCMH_STAMP_SURVIVORS
 } ClusterCurrentMxStampKind;
 
+typedef enum ClusterCurrentMxStampPrepareResult
+{
+	CCMH_STAMP_PREPARE_OK = 0,
+	CCMH_STAMP_PREPARE_RETRY,
+	CCMH_STAMP_PREPARE_REFUSED
+} ClusterCurrentMxStampPrepareResult;
+
+typedef struct ClusterCurrentMxStampPrepareFailure
+{
+	ClusterCtrcPrepareResult prepare_result;
+	TransactionId member_xid;
+	uint16 participant_node_id;
+} ClusterCurrentMxStampPrepareFailure;
+
 static void
 cluster_current_mx_operation_init(ClusterCurrentMxOperationState *operation)
 {
@@ -8633,9 +8795,12 @@ cluster_current_mx_compose_remote_single(
 	if (!MultiXactIdIsValid(descriptor_mxid)
 		|| descriptor_origin < 0
 		|| descriptor_origin >= CLUSTER_MAX_NODES)
+	{
+		cluster_current_mx_operation_finish(operation);
 		ereport(ERROR,
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg("current MultiXact single-holder descriptor identity is invalid")));
+	}
 	descriptor_key.origin_node_id = (uint16) descriptor_origin;
 	descriptor_key.multixact_id = descriptor_mxid;
 	descriptor_key.cluster_epoch = (uint32) current_epoch;
@@ -8704,7 +8869,6 @@ cluster_current_mx_compose_remote_single(
 			CCMH_FAIL_RECOMPOSE,
 			"the remote single locker receipt proof could not be retained");
 	heap_result->result = TM_Ok;
-	cluster_current_mx_operation_finish(operation);
 	return CCMH_DECIDED;
 }
 
@@ -8963,7 +9127,6 @@ cluster_current_mx_authorize(Relation relation, Buffer buffer, HeapTuple tuple,
 					CCMH_FAIL_RECOMPOSE,
 					"the authority-proven member receipts could not be retained");
 			heap_result->result = TM_Ok;
-			cluster_current_mx_operation_finish(operation);
 			return CCMH_DECIDED;
 		case CMDL_INVISIBLE:
 			heap_result->result = TM_Invisible;
@@ -9172,7 +9335,11 @@ cluster_heap_test_current_mx_authorize_keyshare(
 		&heap_result, &operation);
 	if (disposition != CCMH_DECIDED
 		|| heap_result.normalized_count > normalized_cap)
+	{
+		cluster_current_mx_operation_finish(&operation);
 		return false;
+	}
+	cluster_current_mx_operation_finish(&operation);
 	*result = heap_result.result;
 	*normalized_count = heap_result.normalized_count;
 	memcpy(normalized, heap_result.normalized,
@@ -9278,16 +9445,37 @@ cluster_current_mx_stamp_cancel(ClusterCurrentMxStampPlan *plan)
 }
 
 
+static void
+cluster_current_mx_stamp_prepare_refused_error(
+	ClusterCurrentMxOperationState *operation,
+	const char *site,
+	const ClusterCurrentMxStampPrepareFailure *failure)
+{
+	cluster_current_mx_operation_finish(operation);
+	ereport(ERROR,
+			(errcode(ERRCODE_CLUSTER_CROSS_NODE_WRITE_CONFLICT),
+			 errmsg("current MultiXact CTRC receipt preparation was refused during %s",
+					site),
+			 errdetail("PGRAC_FAMILY=CTRC_RECEIPT PGRAC_REASON=PREPARE_REFUSED "
+					   "site=%s prepare_result=%u member_xid=%u participant=%u",
+					   site,
+					   failure != NULL ? (unsigned int) failure->prepare_result : 0U,
+					   failure != NULL ? failure->member_xid : InvalidTransactionId,
+					   failure != NULL ? (unsigned int) failure->participant_node_id : 0U)));
+}
+
+
 /* Slow participant allocation shared by existing-TID and pending new-TID
  * plans.  The caller holds no heap content lock. */
-static bool
+static ClusterCurrentMxStampPrepareResult
 cluster_current_mx_stamp_prepare_slow(
 	const ClusterCurrentMxHeapResult *authority,
 	const MultiXactMember *members, uint16 member_count,
 	TransactionId requester_xid, uint64 descriptor_hash,
 	const ClusterCtrcTargetV1 *pending_target,
 	ClusterCtrcReceiptHandle *handles, bool *new_receipts,
-	uint16 *receipt_count)
+	uint16 *receipt_count,
+	ClusterCurrentMxStampPrepareFailure *failure_out)
 {
 	static int diagnostic_budget = 24;
 	uint16 i;
@@ -9299,6 +9487,8 @@ cluster_current_mx_stamp_prepare_slow(
 	Assert(new_receipts != NULL);
 	Assert(receipt_count != NULL);
 	*receipt_count = 0;
+	if (failure_out != NULL)
+		MemSet(failure_out, 0, sizeof(*failure_out));
 	for (i = 0; i < member_count; i++)
 	{
 		ClusterCurrentMemberProof proof;
@@ -9351,7 +9541,7 @@ cluster_current_mx_stamp_prepare_slow(
 								members[i].xid, (unsigned int) proof.state,
 								grant, capability_generation, identity_exact)));
 				}
-				return false;
+				return CCMH_STAMP_PREPARE_RETRY;
 			}
 		}
 		else
@@ -9380,7 +9570,7 @@ cluster_current_mx_stamp_prepare_slow(
 								(unsigned int) local_result.status, grant,
 								participant.capability_record_generation)));
 				}
-				return false;
+				return CCMH_STAMP_PREPARE_RETRY;
 			}
 		}
 
@@ -9423,13 +9613,23 @@ cluster_current_mx_stamp_prepare_slow(
 							(unsigned int) publication.reference_kind,
 							descriptor_hash)));
 			}
-			return false;
+			if (prepare_result == CLUSTER_CTRC_PREPARE_REFUSED)
+			{
+				if (failure_out != NULL)
+				{
+					failure_out->prepare_result = prepare_result;
+					failure_out->member_xid = members[i].xid;
+					failure_out->participant_node_id = participant.node_id;
+				}
+				return CCMH_STAMP_PREPARE_REFUSED;
+			}
+			return CCMH_STAMP_PREPARE_RETRY;
 		}
 		new_receipts[*receipt_count]
 			= prepare_result == CLUSTER_CTRC_PREPARE_READY;
 		(*receipt_count)++;
 	}
-	return true;
+	return CCMH_STAMP_PREPARE_OK;
 }
 
 
@@ -9437,18 +9637,20 @@ cluster_current_mx_stamp_prepare_slow(
  * receipt while no heap content lock is held.  The descriptor allocation is
  * deliberately native-atomic; cancellation can only make the complete
  * descriptor an unreachable orphan. */
-static bool
+static ClusterCurrentMxStampPrepareResult
 cluster_current_mx_stamp_prepare_plan(
 	const ClusterCurrentMxHeapResult *authority,
 	TransactionId requester_xid, ClusterCurrentMxStampKind kind,
 	LockTupleMode lock_mode, const ClusterCtrcTargetV1 *pending_target,
 	ClusterCurrentMxStampPlan *plan, TransactionId *xmax,
-	uint16 *infomask, uint16 *infomask2)
+	uint16 *infomask, uint16 *infomask2,
+	ClusterCurrentMxStampPrepareFailure *failure_out)
 {
 	ClusterCurrentMxKey descriptor_key;
 	ClusterCurrentMxMemberDesc descriptor_members[CLUSTER_CURRENT_MX_MAX_MEMBERS];
 	MultiXactMember members[CLUSTER_CURRENT_MX_MAX_MEMBERS];
 	ClusterCurrentMxHeapPublishStage next_stage;
+	ClusterCurrentMxStampPrepareResult slow_result;
 	uint64 epoch;
 	int descriptor_origin;
 	uint16 member_count = 0;
@@ -9462,18 +9664,20 @@ cluster_current_mx_stamp_prepare_plan(
 	MemSet(&descriptor_key, 0, sizeof(descriptor_key));
 	MemSet(descriptor_members, 0, sizeof(descriptor_members));
 	MemSet(members, 0, sizeof(members));
+	if (failure_out != NULL)
+		MemSet(failure_out, 0, sizeof(*failure_out));
 	*xmax = InvalidTransactionId;
 	*infomask = HEAP_XMAX_INVALID;
 	*infomask2 = 0;
 	cluster_current_mx_stamp_members(authority, requester_xid, kind,
 		lock_mode, members, &member_count);
 	if (member_count == 0)
-		return true;
+		return CCMH_STAMP_PREPARE_OK;
 	if (pending_target->kind != CTRC_TARGET_PAGE_PENDING_OFFNUM)
-		return false;
+		return CCMH_STAMP_PREPARE_RETRY;
 	epoch = cluster_epoch_get_current();
 	if (!cluster_current_mx_epoch_supported(epoch))
-		return false;
+		return CCMH_STAMP_PREPARE_RETRY;
 
 	plan->descriptor_mxid = MultiXactIdCreateLocalCurrentMembers(
 		member_count, members);
@@ -9504,24 +9708,26 @@ cluster_current_mx_stamp_prepare_plan(
 				 errmsg("current MultiXact descriptor hash is invalid")));
 	plan->pending_target = *pending_target;
 	plan->pending_target.intended_descriptor_hash = plan->descriptor_hash;
-	if (!cluster_current_mx_stamp_prepare_slow(
+	slow_result = cluster_current_mx_stamp_prepare_slow(
 			authority, members, member_count, requester_xid,
 			plan->descriptor_hash, &plan->pending_target,
-			plan->handles, plan->new_receipts, &plan->receipt_count))
+			plan->handles, plan->new_receipts, &plan->receipt_count,
+			failure_out);
+	if (slow_result != CCMH_STAMP_PREPARE_OK)
 	{
 		cluster_current_mx_stamp_cancel(plan);
-		return false;
+		return slow_result;
 	}
 	if (!cluster_multixact_current_heap_publish_transition(
 			plan->stage, CMX_HEAP_EVENT_PREPARE, &next_stage))
 	{
 		cluster_current_mx_stamp_cancel(plan);
-		return false;
+		return CCMH_STAMP_PREPARE_RETRY;
 	}
 	plan->stage = next_stage;
 	*xmax = (TransactionId)plan->descriptor_mxid;
 	GetMultiXactIdHintBits(plan->descriptor_mxid, infomask, infomask2);
-	return true;
+	return CCMH_STAMP_PREPARE_OK;
 }
 
 
@@ -9534,7 +9740,9 @@ cluster_current_mx_stamp_pending_matches(
 
 	if (plan == NULL || !plan->active
 		|| !cluster_heap_ctrc_pending_offnum_target(
-			relation, buffer, guard, &live_target))
+			relation, buffer, guard,
+			plan->has_space_identity ? &plan->space_identity : NULL,
+			&live_target))
 		return false;
 	live_target.intended_descriptor_hash = plan->descriptor_hash;
 	return memcmp(&live_target, &plan->pending_target,
@@ -9545,34 +9753,39 @@ cluster_current_mx_stamp_pending_matches(
 /* Single-page wrapper.  It returns with the heap buffer EXCLUSIVE, but the
  * complete descriptor materialization and every PREPARE occur while that
  * content lock is absent.  Any page/tuple/PCM drift cancels PREPARED and
- * hands control back to the caller's pre-APPLY retry point. */
-static bool
+ * hands control back to the caller's pre-APPLY retry point; deterministic
+ * CTRC PREPARE refusal propagates CCMH_STAMP_PREPARE_REFUSED immediately. */
+static ClusterCurrentMxStampPrepareResult
 cluster_current_mx_stamp_prepare_existing(
 	Relation relation, Buffer buffer, HeapTuple tuple,
 	const ClusterCurrentMxHeapResult *authority,
 	TransactionId requester_xid, ClusterCurrentMxStampKind kind,
-	LockTupleMode lock_mode, ClusterCurrentMxStampPlan *plan,
-	TransactionId *xmax, uint16 *infomask, uint16 *infomask2)
+	LockTupleMode lock_mode, const ClusterSpaceIdentity *space_identity,
+	ClusterCurrentMxStampPlan *plan,
+	TransactionId *xmax, uint16 *infomask, uint16 *infomask2,
+	ClusterCurrentMxStampPrepareFailure *failure_out)
 {
 	ClusterHeapDmlAuthorityGuard guard;
 	ClusterCtrcTargetV1 pending_target;
-	bool prepared;
+	ClusterCurrentMxStampPrepareResult prepared;
 
 	Assert(relation != NULL);
 	Assert(BufferIsValid(buffer));
 	Assert(tuple != NULL);
 	Assert(plan != NULL);
+	if (failure_out != NULL)
+		MemSet(failure_out, 0, sizeof(*failure_out));
 	if (!cluster_heap_dml_authority_guard_capture(buffer, tuple, &guard)
 		|| !cluster_heap_ctrc_pending_offnum_target(
-			relation, buffer, &guard, &pending_target))
-		return false;
+			relation, buffer, &guard, space_identity, &pending_target))
+		return CCMH_STAMP_PREPARE_RETRY;
 
 	LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
 	PG_TRY();
 	{
 		prepared = cluster_current_mx_stamp_prepare_plan(
 			authority, requester_xid, kind, lock_mode, &pending_target,
-			plan, xmax, infomask, infomask2);
+			plan, xmax, infomask, infomask2, failure_out);
 	}
 	PG_CATCH();
 	{
@@ -9590,16 +9803,26 @@ cluster_current_mx_stamp_prepare_existing(
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
-	if (!prepared
+	if (prepared == CCMH_STAMP_PREPARE_REFUSED)
+	{
+		cluster_current_mx_stamp_cancel(plan);
+		return CCMH_STAMP_PREPARE_REFUSED;
+	}
+	if (prepared == CCMH_STAMP_PREPARE_OK && plan->active && space_identity != NULL)
+	{
+		plan->has_space_identity = true;
+		plan->space_identity = *space_identity;
+	}
+	if (prepared != CCMH_STAMP_PREPARE_OK
 		|| !cluster_heap_dml_authority_guard_recheck(buffer, &guard)
 		|| !cluster_current_mx_stamp_pending_matches(
 			relation, buffer, &guard, plan))
 	{
 		cluster_current_mx_stamp_cancel(plan);
-		return false;
+		return CCMH_STAMP_PREPARE_RETRY;
 	}
 	plan->authority_guard = guard;
-	return true;
+	return CCMH_STAMP_PREPARE_OK;
 }
 
 
@@ -9641,37 +9864,41 @@ cluster_current_mx_stamp_relock_heap_pair(Buffer old_buffer, Buffer new_buffer)
  * version references SURVIVORS only.  Both page plans are captured under the
  * final pair of content locks; both slow materializations/PREPARE runs occur
  * with neither heap content lock held. */
-static bool
+static ClusterCurrentMxStampPrepareResult
 cluster_current_mx_stamp_prepare_update_pair(
 	Relation relation, Buffer old_buffer, HeapTuple old_tuple,
 	Buffer new_buffer, const ClusterCurrentMxHeapResult *authority,
 	TransactionId requester_xid, LockTupleMode lock_mode,
+	const ClusterSpaceIdentity *space_identity,
 	ClusterCurrentMxStampPlan *old_plan,
 	ClusterCurrentMxStampPlan *new_plan,
 	TransactionId *old_xmax, uint16 *old_infomask, uint16 *old_infomask2,
-	TransactionId *new_xmax, uint16 *new_infomask, uint16 *new_infomask2)
+	TransactionId *new_xmax, uint16 *new_infomask, uint16 *new_infomask2,
+	ClusterCurrentMxStampPrepareFailure *failure_out)
 {
 	static int diagnostic_budget = 24;
 	ClusterHeapDmlAuthorityGuard old_guard;
 	ClusterHeapDmlAuthorityGuard new_guard;
 	ClusterCtrcTargetV1 old_pending;
 	ClusterCtrcTargetV1 new_pending;
-	bool old_prepared = false;
-	bool new_prepared = false;
+	ClusterCurrentMxStampPrepareResult old_prepared = CCMH_STAMP_PREPARE_RETRY;
+	ClusterCurrentMxStampPrepareResult new_prepared = CCMH_STAMP_PREPARE_RETRY;
 
 	Assert(relation != NULL);
 	Assert(BufferIsValid(old_buffer));
 	Assert(BufferIsValid(new_buffer));
 	Assert(old_tuple != NULL);
+	if (failure_out != NULL)
+		MemSet(failure_out, 0, sizeof(*failure_out));
 	if (!cluster_heap_dml_authority_guard_capture(
 			old_buffer, old_tuple, &old_guard)
 		|| !cluster_heap_dml_authority_guard_capture(
 			new_buffer, NULL, &new_guard)
 		|| !cluster_heap_ctrc_pending_offnum_target(
-			relation, old_buffer, &old_guard, &old_pending)
+			relation, old_buffer, &old_guard, space_identity, &old_pending)
 		|| !cluster_heap_ctrc_pending_offnum_target(
-			relation, new_buffer, &new_guard, &new_pending))
-		return false;
+			relation, new_buffer, &new_guard, space_identity, &new_pending))
+		return CCMH_STAMP_PREPARE_RETRY;
 
 	if (new_buffer != old_buffer)
 		LockBuffer(new_buffer, BUFFER_LOCK_UNLOCK);
@@ -9681,12 +9908,12 @@ cluster_current_mx_stamp_prepare_update_pair(
 		old_prepared = cluster_current_mx_stamp_prepare_plan(
 			authority, requester_xid, CCMH_STAMP_PRIMARY, lock_mode,
 			&old_pending, old_plan, old_xmax, old_infomask,
-			old_infomask2);
-		if (old_prepared)
+			old_infomask2, failure_out);
+		if (old_prepared == CCMH_STAMP_PREPARE_OK)
 			new_prepared = cluster_current_mx_stamp_prepare_plan(
 				authority, requester_xid, CCMH_STAMP_SURVIVORS, lock_mode,
 				&new_pending, new_plan, new_xmax, new_infomask,
-				new_infomask2);
+				new_infomask2, failure_out);
 	}
 	PG_CATCH();
 	{
@@ -9695,7 +9922,7 @@ cluster_current_mx_stamp_prepare_update_pair(
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
-	if (!old_prepared || !new_prepared)
+	if (old_prepared != CCMH_STAMP_PREPARE_OK || new_prepared != CCMH_STAMP_PREPARE_OK)
 	{
 		cluster_current_mx_stamp_cancel(old_plan);
 		cluster_current_mx_stamp_cancel(new_plan);
@@ -9712,6 +9939,28 @@ cluster_current_mx_stamp_prepare_update_pair(
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+	if (old_prepared == CCMH_STAMP_PREPARE_REFUSED
+		|| new_prepared == CCMH_STAMP_PREPARE_REFUSED)
+	{
+		cluster_current_mx_stamp_cancel(old_plan);
+		cluster_current_mx_stamp_cancel(new_plan);
+		return CCMH_STAMP_PREPARE_REFUSED;
+	}
+	if (old_prepared == CCMH_STAMP_PREPARE_OK
+		&& new_prepared == CCMH_STAMP_PREPARE_OK
+		&& space_identity != NULL)
+	{
+		if (old_plan->active)
+		{
+			old_plan->has_space_identity = true;
+			old_plan->space_identity = *space_identity;
+		}
+		if (new_plan->active)
+		{
+			new_plan->has_space_identity = true;
+			new_plan->space_identity = *space_identity;
+		}
+	}
 	{
 		bool old_guard_current = cluster_heap_dml_authority_guard_recheck(
 			old_buffer, &old_guard);
@@ -9723,7 +9972,8 @@ cluster_current_mx_stamp_prepare_update_pair(
 			|| cluster_current_mx_stamp_pending_matches(
 				relation, new_buffer, &new_guard, new_plan);
 
-		if (!old_prepared || !new_prepared || !old_guard_current
+		if (old_prepared != CCMH_STAMP_PREPARE_OK
+			|| new_prepared != CCMH_STAMP_PREPARE_OK || !old_guard_current
 			|| !new_guard_current || !old_pending_current
 			|| !new_pending_current)
 		{
@@ -9733,7 +9983,9 @@ cluster_current_mx_stamp_prepare_update_pair(
 				ereport(LOG,
 						(errmsg_internal(
 							"current-MultiXact stamp-pair diagnostic: old_prepared=%d new_prepared=%d old_guard=%d new_guard=%d old_pending=%d new_pending=%d old_active=%d new_active=%d old_receipts=%u new_receipts=%u",
-							old_prepared, new_prepared, old_guard_current,
+							old_prepared == CCMH_STAMP_PREPARE_OK,
+							new_prepared == CCMH_STAMP_PREPARE_OK,
+							old_guard_current,
 							new_guard_current, old_pending_current,
 							new_pending_current, old_plan->active,
 							new_plan->active,
@@ -9742,13 +9994,13 @@ cluster_current_mx_stamp_prepare_update_pair(
 			}
 			cluster_current_mx_stamp_cancel(old_plan);
 			cluster_current_mx_stamp_cancel(new_plan);
-			return false;
+			return CCMH_STAMP_PREPARE_RETRY;
 		}
 	}
 	old_plan->authority_guard = old_guard;
 	if (new_plan->active)
 		new_plan->authority_guard = new_guard;
-	return true;
+	return CCMH_STAMP_PREPARE_OK;
 }
 
 
@@ -11664,6 +11916,9 @@ cluster_writer_terminal:				/* PGRAC: spec-7.1a D0 chained result */
 			UnlockTupleTuplock(relation, &(tp.t_self), LockTupleExclusive);
 		if (vmbuffer != InvalidBuffer)
 			ReleaseBuffer(vmbuffer);
+#ifdef USE_PGRAC_CLUSTER
+		cluster_current_mx_operation_finish(&cluster_current_mx_operation);
+#endif
 		return result;
 	}
 
@@ -11760,7 +12015,8 @@ cluster_writer_terminal:				/* PGRAC: spec-7.1a D0 chained result */
 			undo_payload_len = sizeof(UndoDeletePayload) + (uint16) tp.t_len;
 			undo_result = cluster_heap_itl_prepare_prepared_undo(
 				relation, buffer, &tp, canonical_xid, false, &undo_receipt, undo_payload_len,
-				&targets_invalidated, NULL, NULL, NULL, NULL);
+				&targets_invalidated, NULL, NULL, NULL, NULL,
+				cluster_page_versioned ? &cluster_page_identity : NULL);
 
 			if (undo_result
 				== CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED)
@@ -11838,11 +12094,27 @@ cluster_writer_terminal:				/* PGRAC: spec-7.1a D0 chained result */
 #ifdef USE_PGRAC_CLUSTER
 	if (cluster_current_mx_recomposed)
 	{
-		if (!cluster_current_mx_stamp_prepare_existing(
+		ClusterCurrentMxStampPrepareFailure prepare_failure = { 0 };
+		ClusterCurrentMxStampPrepareResult prepare_result;
+
+		prepare_result = cluster_current_mx_stamp_prepare_existing(
 				relation, buffer, &tp, &cluster_current_mx, xid,
 				CCMH_STAMP_PRIMARY, LockTupleExclusive,
+				cluster_page_versioned ? &cluster_page_identity : NULL,
 				&cluster_current_mx_plan, &new_xmax,
-				&new_infomask, &new_infomask2))
+				&new_infomask, &new_infomask2, &prepare_failure);
+		if (prepare_result == CCMH_STAMP_PREPARE_REFUSED)
+		{
+			if (old_key_tuple != NULL && old_key_copied)
+			{
+				heap_freetuple(old_key_tuple);
+				old_key_tuple = NULL;
+				old_key_copied = false;
+			}
+			cluster_current_mx_stamp_prepare_refused_error(
+				&cluster_current_mx_operation, "heap_delete", &prepare_failure);
+		}
+		if (prepare_result != CCMH_STAMP_PREPARE_OK)
 		{
 			if (old_key_tuple != NULL && old_key_copied)
 			{
@@ -11996,7 +12268,9 @@ cluster_writer_terminal:				/* PGRAC: spec-7.1a D0 chained result */
 			undo_target.offnum = ItemPointerGetOffsetNumber(&tp.t_self);
 			undo_plan_result = cluster_heap_itl_plan_prepared_undo_target(
 				relation, buffer, &tp, canonical_xid, false, false, &undo_receipt,
-				0, undo_payload_buf, undo_payload_len, &undo_plan);
+				0, undo_payload_buf, undo_payload_len,
+				cluster_page_versioned ? &cluster_page_identity : NULL,
+				&undo_plan);
 			if (undo_plan_result == CLUSTER_HEAP_PREPARED_UNDO_READY)
 			{
 				undo_plan_count = 1;
@@ -12104,12 +12378,15 @@ cluster_writer_terminal:				/* PGRAC: spec-7.1a D0 chained result */
 			goto l1;
 		}
 		if (boundary_result != CLUSTER_HEAP_BOUNDARY_APPLIED)
+		{
+			cluster_current_mx_operation_finish(&cluster_current_mx_operation);
 			ereport(ERROR,
 					(errcode(ERRCODE_CLUSTER_CROSS_NODE_WRITE_CONFLICT),
 					 errmsg("heap delete unified receipt boundary was refused"),
 					 errdetail("PGRAC_FAMILY=UNDO_RECEIPT PGRAC_REASON=CALLER_CAUSE_UNPROVEN "
 							   "PGRAC_NODE=%d PGRAC_ATTEMPT=0 ",
 							   cluster_node_id)));
+		}
 		if (undo_plan_count > 0)
 		{
 			if (UBA_is_invalid(undo_uba))
@@ -12136,12 +12413,8 @@ cluster_writer_terminal:				/* PGRAC: spec-7.1a D0 chained result */
 		if (cluster_page_versions.entry_count == 2)
 			MarkBufferDirty(vmbuffer);
 	}
-	if (cluster_itl_active)
 	{
-		cluster_itl_stamp_active_with_history(buffer, cluster_itl_slot, canonical_xid,
-								 cluster_itl_write_scn, cluster_itl_uba);
-		tp.t_data->t_itl_slot_idx = cluster_itl_slot;
-	}
+		uint8 prev_itl_slot = tp.t_data->t_itl_slot_idx;
 #endif
 
 	/*
@@ -12175,6 +12448,9 @@ cluster_writer_terminal:				/* PGRAC: spec-7.1a D0 chained result */
 	{
 		tp.t_data->t_infomask &= ~(HEAP_XMAX_BITS | HEAP_MOVED);
 		tp.t_data->t_infomask2 &= ~HEAP_KEYS_UPDATED;
+#ifdef USE_PGRAC_CLUSTER
+		tp.t_data->t_infomask2 &= ~HEAP_CLUSTER_XMAX_CLEANED;
+#endif
 		tp.t_data->t_infomask |= new_infomask;
 		tp.t_data->t_infomask2 |= new_infomask2;
 		HeapTupleHeaderClearHotUpdated(tp.t_data);
@@ -12187,6 +12463,17 @@ cluster_writer_terminal:				/* PGRAC: spec-7.1a D0 chained result */
 		if (changingPart)
 			HeapTupleHeaderSetMovedPartitions(tp.t_data);
 	}
+
+#ifdef USE_PGRAC_CLUSTER
+	if (cluster_itl_active) {
+		/* Match heap_xlog_delete order: cleanout sees pre-patch slot index. */
+		tp.t_data->t_itl_slot_idx = prev_itl_slot;
+		cluster_itl_stamp_active_with_history(buffer, cluster_itl_slot, canonical_xid,
+											  cluster_itl_write_scn, cluster_itl_uba);
+		tp.t_data->t_itl_slot_idx = cluster_itl_slot;
+	}
+	}
+#endif
 
 	MarkBufferDirty(buffer);
 
@@ -12305,6 +12592,7 @@ cluster_writer_terminal:				/* PGRAC: spec-7.1a D0 chained result */
 #ifdef USE_PGRAC_CLUSTER
 	if (cluster_current_mx_recomposed)
 		cluster_current_mx_stamp_published(&cluster_current_mx_plan);
+	cluster_current_mx_operation_finish(&cluster_current_mx_operation);
 #endif
 
 	if (vm_locked)
@@ -12837,8 +13125,6 @@ l2:
 				goto cluster_current_mx_update_decided;
 			}
 		}
-		cluster_current_mx_operation_finish(
-			&cluster_current_mx_operation);
 		{
 			ClusterCurrentMxHeapDisposition current_mx_disposition;
 
@@ -13156,6 +13442,9 @@ cluster_writer_terminal:				/* PGRAC: spec-7.1a D0 chained result */
 		bms_free(id_attrs);
 		bms_free(modified_attrs);
 		bms_free(interesting_attrs);
+#ifdef USE_PGRAC_CLUSTER
+		cluster_current_mx_operation_finish(&cluster_current_mx_operation);
+#endif
 		return result;
 	}
 
@@ -13346,15 +13635,24 @@ cluster_writer_terminal:				/* PGRAC: spec-7.1a D0 chained result */
 #ifdef USE_PGRAC_CLUSTER
 		if (cluster_current_mx_recomposed)
 		{
+			ClusterCurrentMxStampPrepareFailure prepare_failure = { 0 };
+			ClusterCurrentMxStampPrepareResult prepare_result;
+
 			/* Preserve PostgreSQL's native TEMP_LOCK boundary.  Descriptor
 			 * materialization and PREPARE run without heap content; drift here
 			 * is still pre-APPLY and returns to the existing l2 recheck. */
-			if (!cluster_current_mx_stamp_prepare_existing(
+			prepare_result = cluster_current_mx_stamp_prepare_existing(
 					relation, buffer, &oldtup, &cluster_current_mx, xid,
 					CCMH_STAMP_TEMP_LOCK, *lockmode,
+					cluster_page_versioned ? &cluster_page_identity : NULL,
 					&cluster_current_mx_temp_lock_plan,
 					&xmax_lock_old_tuple, &infomask_lock_old_tuple,
-					&infomask2_lock_old_tuple))
+					&infomask2_lock_old_tuple, &prepare_failure);
+			if (prepare_result == CCMH_STAMP_PREPARE_REFUSED)
+				cluster_current_mx_stamp_prepare_refused_error(
+					&cluster_current_mx_operation, "heap_update_temp_lock",
+					&prepare_failure);
+			if (prepare_result != CCMH_STAMP_PREPARE_OK)
 			{
 				cid = pgrac_entry_cid;
 				iscombo = false;
@@ -13491,7 +13789,7 @@ cluster_writer_terminal:				/* PGRAC: spec-7.1a D0 chained result */
 			planned_temp_lock_tuple.t_data->t_infomask
 				&= ~(HEAP_XMAX_BITS | HEAP_MOVED);
 			planned_temp_lock_tuple.t_data->t_infomask2
-				&= ~HEAP_KEYS_UPDATED;
+				&= ~(HEAP_KEYS_UPDATED | HEAP_CLUSTER_XMAX_CLEANED);
 			HeapTupleClearHotUpdated(&planned_temp_lock_tuple);
 			HeapTupleHeaderSetXmax(planned_temp_lock_tuple.t_data,
 				xmax_lock_old_tuple);
@@ -13549,12 +13847,16 @@ cluster_writer_terminal:				/* PGRAC: spec-7.1a D0 chained result */
 			}
 			if (temp_lock_boundary_result
 				!= CLUSTER_HEAP_BOUNDARY_APPLIED)
+			{
+				cluster_current_mx_operation_finish(
+					&cluster_current_mx_operation);
 				ereport(ERROR,
 						(errcode(ERRCODE_CLUSTER_CROSS_NODE_WRITE_CONFLICT),
 						 errmsg("current MultiXact TEMP_LOCK receipt boundary was refused"),
 						 errdetail("PGRAC_FAMILY=UNDO_RECEIPT PGRAC_REASON=CALLER_CAUSE_UNPROVEN "
 								   "PGRAC_NODE=%d PGRAC_ATTEMPT=0 ",
 								   cluster_node_id)));
+			}
 		}
 #endif
 
@@ -13577,6 +13879,9 @@ cluster_writer_terminal:				/* PGRAC: spec-7.1a D0 chained result */
 		{
 		oldtup.t_data->t_infomask &= ~(HEAP_XMAX_BITS | HEAP_MOVED);
 		oldtup.t_data->t_infomask2 &= ~HEAP_KEYS_UPDATED;
+#ifdef USE_PGRAC_CLUSTER
+		oldtup.t_data->t_infomask2 &= ~HEAP_CLUSTER_XMAX_CLEANED;
+#endif
 		HeapTupleClearHotUpdated(&oldtup);
 		/* ... and store info about transaction updating this tuple */
 		Assert(TransactionIdIsValid(xmax_lock_old_tuple));
@@ -14194,10 +14499,13 @@ l_pgrac_reacquire:
 		if (newbuf != buffer && PageHasItl(BufferGetPage(newbuf)))
 			ctrc_required_mask |= UINT8_C(2);
 		if (!cluster_heap_ctrc_pending_itl_target(relation, buffer,
-				&old_dml_guard, UNDO_RECORD_UPDATE, &ctrc_pending_targets[0])
+				&old_dml_guard, UNDO_RECORD_UPDATE,
+				cluster_page_versioned ? &cluster_page_identity : NULL,
+				&ctrc_pending_targets[0])
 			|| ((ctrc_required_mask & UINT8_C(2)) != 0
 				&& !cluster_heap_ctrc_pending_itl_target(relation, newbuf,
 					&new_dml_guard, UNDO_RECORD_UPDATE,
+					cluster_page_versioned ? &cluster_page_identity : NULL,
 					&ctrc_pending_targets[1])))
 		{
 			ctrc_target_mismatch = true;
@@ -14442,13 +14750,33 @@ l_pgrac_reacquire:
 #ifdef USE_PGRAC_CLUSTER
 	if (cluster_current_mx_recomposed)
 	{
-		if (!cluster_current_mx_stamp_prepare_update_pair(
+		ClusterCurrentMxStampPrepareFailure prepare_failure = { 0 };
+		ClusterCurrentMxStampPrepareResult prepare_result;
+
+		prepare_result = cluster_current_mx_stamp_prepare_update_pair(
 				relation, buffer, &oldtup, newbuf, &cluster_current_mx,
-				xid, *lockmode, &cluster_current_mx_old_plan,
+				xid, *lockmode,
+				cluster_page_versioned ? &cluster_page_identity : NULL,
+				&cluster_current_mx_old_plan,
 				&cluster_current_mx_new_plan, &xmax_old_tuple,
 				&infomask_old_tuple, &infomask2_old_tuple,
 				&xmax_new_tuple, &infomask_new_tuple,
-				&infomask2_new_tuple))
+				&infomask2_new_tuple, &prepare_failure);
+		if (prepare_result == CCMH_STAMP_PREPARE_REFUSED)
+		{
+			if (old_key_tuple != NULL && old_key_copied)
+			{
+				heap_freetuple(old_key_tuple);
+				old_key_tuple = NULL;
+				old_key_copied = false;
+			}
+			if (heaptup != newtup)
+				heap_freetuple(heaptup);
+			cluster_current_mx_stamp_prepare_refused_error(
+				&cluster_current_mx_operation, "heap_update_primary",
+				&prepare_failure);
+		}
+		if (prepare_result != CCMH_STAMP_PREPARE_OK)
 		{
 			if (old_key_tuple != NULL && old_key_copied)
 			{
@@ -14827,7 +15155,9 @@ l_pgrac_reacquire:
 							cluster_heap_update_lock_handoff_allowed(old_tuple_temp_locked,
 								infomask_new_tuple),
 							&undo_receipt, 0, undo_payload_buf,
-							cluster_itl_undo_payload_len, &undo_plans[0]);
+							cluster_itl_undo_payload_len,
+							cluster_page_versioned ? &cluster_page_identity : NULL,
+							&undo_plans[0]);
 					if (undo_plan_result == CLUSTER_HEAP_PREPARED_UNDO_READY)
 						undo_plan_count = 1;
 					else if (undo_plan_result
@@ -14845,7 +15175,9 @@ l_pgrac_reacquire:
 							= cluster_heap_itl_plan_prepared_undo_target(
 								relation, newbuf, NULL, canonical_xid, false, false,
 								&undo_receipt, 1, undo_payload_buf,
-								cluster_itl_undo_payload_len, &undo_plans[1]);
+								cluster_itl_undo_payload_len,
+								cluster_page_versioned ? &cluster_page_identity : NULL,
+								&undo_plans[1]);
 						if (undo_plan_result
 							== CLUSTER_HEAP_PREPARED_UNDO_READY)
 							undo_plan_count = 2;
@@ -15039,12 +15371,15 @@ l_pgrac_reacquire:
 			goto l2;
 		}
 		if (boundary_result != CLUSTER_HEAP_BOUNDARY_APPLIED)
+		{
+			cluster_current_mx_operation_finish(&cluster_current_mx_operation);
 			ereport(ERROR,
 					(errcode(ERRCODE_CLUSTER_CROSS_NODE_WRITE_CONFLICT),
 					 errmsg("heap update unified receipt boundary was refused"),
 					 errdetail("PGRAC_FAMILY=UNDO_RECEIPT PGRAC_REASON=CALLER_CAUSE_UNPROVEN "
 							   "PGRAC_NODE=%d PGRAC_ATTEMPT=0 ",
 							   cluster_node_id)));
+		}
 		if (undo_plan_count > 0)
 		{
 			if (UBA_is_invalid(undo_uba))
@@ -15079,23 +15414,15 @@ l_pgrac_reacquire:
 		if (vm_locked_new && (!vm_locked || vmbuffer_new != vmbuffer))
 			MarkBufferDirty(vmbuffer_new);
 	}
-	if (cluster_itl_old_active)
 	{
-		cluster_itl_stamp_active_with_history(buffer, cluster_itl_old_slot, canonical_xid,
-								 cluster_itl_old_write_scn, cluster_itl_uba);
-		oldtup.t_data->t_itl_slot_idx = cluster_itl_old_slot;
-	}
-	if (cluster_itl_new_active)
-	{
-		cluster_itl_stamp_active_with_history(newbuf, cluster_itl_new_slot, canonical_xid,
-								 cluster_itl_new_write_scn, cluster_itl_uba);
-		heaptup->t_data->t_itl_slot_idx = cluster_itl_new_slot;
-	}
-	else if (cluster_itl_old_active)
-	{
-		/* Same-page UPDATE: old and new tuple versions share one ITL slot. */
-		heaptup->t_data->t_itl_slot_idx = cluster_itl_old_slot;
-	}
+		uint8 prev_old_itl_slot = oldtup.t_data->t_itl_slot_idx;
+
+		if (cluster_itl_new_active) {
+			heaptup->t_data->t_itl_slot_idx = cluster_itl_new_slot;
+		} else if (cluster_itl_old_active) {
+			/* Same-page UPDATE: old and new tuple versions share one ITL slot. */
+			heaptup->t_data->t_itl_slot_idx = cluster_itl_old_slot;
+		}
 #endif
 
 	/*
@@ -15185,6 +15512,9 @@ l_pgrac_reacquire:
 	{
 		oldtup.t_data->t_infomask &= ~(HEAP_XMAX_BITS | HEAP_MOVED);
 		oldtup.t_data->t_infomask2 &= ~HEAP_KEYS_UPDATED;
+#ifdef USE_PGRAC_CLUSTER
+		oldtup.t_data->t_infomask2 &= ~HEAP_CLUSTER_XMAX_CLEANED;
+#endif
 		/* ... and store info about transaction updating this tuple */
 		Assert(TransactionIdIsValid(xmax_old_tuple));
 		HeapTupleHeaderSetXmax(oldtup.t_data, xmax_old_tuple);
@@ -15195,6 +15525,21 @@ l_pgrac_reacquire:
 		/* record address of new tuple in t_ctid of old one */
 		oldtup.t_data->t_ctid = heaptup->t_self;
 	}
+
+#ifdef USE_PGRAC_CLUSTER
+	if (cluster_itl_old_active) {
+		/* Match heap_xlog_update order: cleanout sees pre-patch slot index. */
+		oldtup.t_data->t_itl_slot_idx = prev_old_itl_slot;
+		cluster_itl_stamp_active_with_history(buffer, cluster_itl_old_slot, canonical_xid,
+											  cluster_itl_old_write_scn, cluster_itl_uba);
+		oldtup.t_data->t_itl_slot_idx = cluster_itl_old_slot;
+	}
+	if (cluster_itl_new_active) {
+		cluster_itl_stamp_active_with_history(newbuf, cluster_itl_new_slot, canonical_xid,
+											  cluster_itl_new_write_scn, cluster_itl_uba);
+	}
+	}
+#endif
 
 	/* clear PD_ALL_VISIBLE flags, reset all visibilitymap bits */
 	if (PageIsAllVisible(BufferGetPage(buffer)))
@@ -15327,6 +15672,7 @@ l_pgrac_reacquire:
 		cluster_current_mx_stamp_published(&cluster_current_mx_old_plan);
 		cluster_current_mx_stamp_published(&cluster_current_mx_new_plan);
 	}
+	cluster_current_mx_operation_finish(&cluster_current_mx_operation);
 #endif
 
 	if (vm_locked)
@@ -16165,16 +16511,15 @@ l3:
 						goto failed;
 					}
 				}
-				cluster_current_mx_operation_finish(
-					&cluster_current_mx_operation);
 				cluster_current_mx_handled = true;
 				cluster_current_mx_recomposed = cluster_current_mx.result == TM_Ok;
+				if (!cluster_current_mx_recomposed)
+					cluster_current_mx_operation_finish(
+						&cluster_current_mx_operation);
 				result = cluster_current_mx.result;
 				goto failed;
 			}
 
-			cluster_current_mx_operation_finish(
-				&cluster_current_mx_operation);
 			current_mx_disposition = cluster_current_mx_compose_remote_single(
 				*buffer, tuple, GetCurrentTransactionId(), mode, false,
 				&cluster_current_mx, &cluster_current_mx_operation);
@@ -17084,7 +17429,8 @@ failed:
 					relation, *buffer, tuple, canonical_xid, true, &undo_receipt,
 					sizeof(UndoItlPayload), &targets_invalidated, &refusal_reason,
 					wait_policy == LockWaitBlock ? &itl_capacity_absolute_deadline_us : NULL,
-					&content_unlocked, &itl_retry);
+					&content_unlocked, &itl_retry,
+					cluster_page_versioned ? &cluster_page_identity : NULL);
 				if (undo_result == CLUSTER_HEAP_PREPARED_UNDO_WOULD_BLOCK) {
 					if (wait_policy == LockWaitSkip) {
 						result = TM_WouldBlock;
@@ -17162,12 +17508,20 @@ failed:
 	{
 		uint16 expected_infomask = new_infomask;
 		uint16 expected_infomask2 = new_infomask2;
+		ClusterCurrentMxStampPrepareFailure prepare_failure = { 0 };
+		ClusterCurrentMxStampPrepareResult prepare_result;
 
-		if (!cluster_current_mx_stamp_prepare_existing(
+		prepare_result = cluster_current_mx_stamp_prepare_existing(
 				relation, *buffer, tuple, &cluster_current_mx,
 				GetCurrentTransactionId(), CCMH_STAMP_TEMP_LOCK, mode,
+				cluster_page_versioned ? &cluster_page_identity : NULL,
 				&cluster_current_mx_lock_plan, &xid,
-				&new_infomask, &new_infomask2))
+				&new_infomask, &new_infomask2, &prepare_failure);
+		if (prepare_result == CCMH_STAMP_PREPARE_REFUSED)
+			cluster_current_mx_stamp_prepare_refused_error(
+				&cluster_current_mx_operation, "heap_lock_tuple",
+				&prepare_failure);
+		if (prepare_result != CCMH_STAMP_PREPARE_OK)
 		{
 			cluster_current_mx_operation_restart(&cluster_current_mx_operation);
 			goto l3;
@@ -17176,6 +17530,7 @@ failed:
 			|| new_infomask2 != expected_infomask2)
 		{
 			cluster_current_mx_stamp_cancel(&cluster_current_mx_lock_plan);
+			cluster_current_mx_operation_finish(&cluster_current_mx_operation);
 			ereport(ERROR,
 					(errcode(ERRCODE_DATA_CORRUPTED),
 					 errmsg("current MultiXact tuple-lock hint plan changed")));
@@ -17280,6 +17635,7 @@ failed:
 				undo_plan_result = cluster_heap_itl_plan_prepared_undo_target(
 					relation, *buffer, tuple, canonical_xid, true, false,
 					&undo_receipt, 0, &undo_payload, sizeof(undo_payload),
+					cluster_page_versioned ? &cluster_page_identity : NULL,
 					&undo_plan);
 				if (undo_plan_result == CLUSTER_HEAP_PREPARED_UNDO_READY)
 				{
@@ -17393,12 +17749,15 @@ failed:
 			goto l3;
 		}
 		if (boundary_result != CLUSTER_HEAP_BOUNDARY_APPLIED)
+		{
+			cluster_current_mx_operation_finish(&cluster_current_mx_operation);
 			ereport(ERROR,
 					(errcode(ERRCODE_CLUSTER_CROSS_NODE_WRITE_CONFLICT),
 					 errmsg("heap tuple lock unified receipt boundary was refused"),
 					 errdetail("PGRAC_FAMILY=UNDO_RECEIPT PGRAC_REASON=CALLER_CAUSE_UNPROVEN "
 							   "PGRAC_NODE=%d PGRAC_ATTEMPT=0 ",
 							   cluster_node_id)));
+		}
 		if (undo_plan_count > 0)
 		{
 			if (UBA_is_invalid(undo_uba))
@@ -17452,6 +17811,9 @@ failed:
 	{
 		tuple->t_data->t_infomask &= ~HEAP_XMAX_BITS;
 		tuple->t_data->t_infomask2 &= ~HEAP_KEYS_UPDATED;
+#ifdef USE_PGRAC_CLUSTER
+		tuple->t_data->t_infomask2 &= ~HEAP_CLUSTER_XMAX_CLEANED;
+#endif
 		tuple->t_data->t_infomask |= new_infomask;
 		tuple->t_data->t_infomask2 |= new_infomask2;
 		if (HEAP_XMAX_IS_LOCKED_ONLY(new_infomask))
@@ -17578,6 +17940,7 @@ failed:
 #ifdef USE_PGRAC_CLUSTER
 	if (cluster_current_mx_recomposed)
 		cluster_current_mx_stamp_published(&cluster_current_mx_lock_plan);
+	cluster_current_mx_operation_finish(&cluster_current_mx_operation);
 #endif
 
 	if (vm_locked)
@@ -17641,6 +18004,7 @@ out_locked:
 
 out_unlocked:
 #ifdef USE_PGRAC_CLUSTER
+	cluster_current_mx_operation_finish(&cluster_current_mx_operation);
 	/* All shared mutation is complete; only now expose owned result bytes. */
 	if (owned_storage != NULL)
 		tuple->t_data = (HeapTupleHeader) owned_storage;
@@ -18596,7 +18960,8 @@ l4:
 			undo_result = cluster_heap_itl_prepare_prepared_undo(
 				rel, buf, &mytup, canonical_xid, true, &cluster_chain_receipt,
 				sizeof(UndoItlPayload), &targets_invalidated, NULL,
-				&cluster_chain_capacity_deadline_us, &content_unlocked, NULL);
+				&cluster_chain_capacity_deadline_us, &content_unlocked, NULL,
+				cluster_page_versioned ? &cluster_page_identity : NULL);
 			if (undo_result == CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED)
 			{
 				bool prepare_only
@@ -18692,7 +19057,9 @@ l4:
 				plan_result = cluster_heap_itl_plan_prepared_undo_target(
 					rel, buf, &mytup, canonical_xid, true, false,
 					&cluster_chain_receipt, 0, &undo_payload,
-					sizeof(undo_payload), &undo_plan);
+					sizeof(undo_payload),
+					cluster_page_versioned ? &cluster_page_identity : NULL,
+					&undo_plan);
 				if (plan_result
 					== CLUSTER_HEAP_PREPARED_UNDO_RETRY_REQUIRED)
 					boundary_result = CLUSTER_HEAP_BOUNDARY_ZERO_APPLY_RETRY;
@@ -18800,6 +19167,9 @@ l4:
 		HeapTupleHeaderSetXmax(mytup.t_data, new_xmax);
 		mytup.t_data->t_infomask &= ~HEAP_XMAX_BITS;
 		mytup.t_data->t_infomask2 &= ~HEAP_KEYS_UPDATED;
+#ifdef USE_PGRAC_CLUSTER
+		mytup.t_data->t_infomask2 &= ~HEAP_CLUSTER_XMAX_CLEANED;
+#endif
 		mytup.t_data->t_infomask |= new_infomask;
 		mytup.t_data->t_infomask2 |= new_infomask2;
 
@@ -19363,6 +19733,9 @@ heap_abort_speculative(Relation relation, ItemPointer tid)
 	/* store transaction information of xact deleting the tuple */
 	tp.t_data->t_infomask &= ~(HEAP_XMAX_BITS | HEAP_MOVED);
 	tp.t_data->t_infomask2 &= ~HEAP_KEYS_UPDATED;
+#ifdef USE_PGRAC_CLUSTER
+	tp.t_data->t_infomask2 &= ~HEAP2_CLUSTER_CLEANED_MASK;
+#endif
 
 	/*
 	 * Set the tuple header xmin to InvalidTransactionId.  This makes the
@@ -20594,6 +20967,9 @@ heap_prepare_freeze_tuple(HeapTupleHeader tuple,
 			 * t_infomask2 rather than t_infomask.
 			 */
 			frz->t_infomask &= ~HEAP_XMAX_BITS;
+#ifdef USE_PGRAC_CLUSTER
+			frz->t_infomask2 &= ~HEAP_CLUSTER_XMAX_CLEANED;
+#endif
 			frz->xmax = newxmax;
 			if (flags & FRM_MARK_COMMITTED)
 				frz->t_infomask |= HEAP_XMAX_COMMITTED;
@@ -20618,6 +20994,9 @@ heap_prepare_freeze_tuple(HeapTupleHeader tuple,
 			 */
 			frz->t_infomask &= ~HEAP_XMAX_BITS;
 			frz->t_infomask2 &= ~HEAP_KEYS_UPDATED;
+#ifdef USE_PGRAC_CLUSTER
+			frz->t_infomask2 &= ~HEAP_CLUSTER_XMAX_CLEANED;
+#endif
 			GetMultiXactIdHintBits(newxmax, &newbits, &newbits2);
 			frz->t_infomask |= newbits;
 			frz->t_infomask2 |= newbits2;
@@ -20677,6 +21056,9 @@ heap_prepare_freeze_tuple(HeapTupleHeader tuple,
 		Assert(!xmin_already_frozen);
 
 		frz->t_infomask |= HEAP_XMIN_FROZEN;
+#ifdef USE_PGRAC_CLUSTER
+		frz->t_infomask2 &= ~HEAP_CLUSTER_XMIN_CLEANED;
+#endif
 	}
 	if (replace_xvac)
 	{
@@ -20713,6 +21095,9 @@ heap_prepare_freeze_tuple(HeapTupleHeader tuple,
 		frz->t_infomask |= HEAP_XMAX_INVALID;
 		frz->t_infomask2 &= ~HEAP_HOT_UPDATED;
 		frz->t_infomask2 &= ~HEAP_KEYS_UPDATED;
+#ifdef USE_PGRAC_CLUSTER
+		frz->t_infomask2 &= ~HEAP_CLUSTER_XMAX_CLEANED;
+#endif
 	}
 
 	/*
@@ -23463,6 +23848,9 @@ fix_infomask_from_infobits(uint8 infobits, uint16 *infomask, uint16 *infomask2)
 	*infomask &= ~(HEAP_XMAX_IS_MULTI | HEAP_XMAX_LOCK_ONLY |
 				   HEAP_XMAX_KEYSHR_LOCK | HEAP_XMAX_EXCL_LOCK);
 	*infomask2 &= ~HEAP_KEYS_UPDATED;
+#ifdef USE_PGRAC_CLUSTER
+	*infomask2 &= ~HEAP_CLUSTER_XMAX_CLEANED;
+#endif
 
 	if (infobits & XLHL_XMAX_IS_MULTI)
 		*infomask |= HEAP_XMAX_IS_MULTI;
@@ -23524,8 +23912,12 @@ heap_xlog_delete(XLogReaderState *record)
 								   &htup->t_infomask, &htup->t_infomask2);
 		if (!(xlrec->flags & XLH_DELETE_IS_SUPER))
 			HeapTupleHeaderSetXmax(htup, xlrec->xmax);
-		else
+		else {
+#ifdef USE_PGRAC_CLUSTER
+			htup->t_infomask2 &= ~HEAP_CLUSTER_XMIN_CLEANED;
+#endif
 			HeapTupleHeaderSetXmin(htup, InvalidTransactionId);
+		}
 		HeapTupleHeaderSetCmax(htup, FirstCommandId, false);
 
 		/* Mark the page as a candidate for pruning */
@@ -23571,7 +23963,7 @@ heap_xlog_insert(XLogReaderState *record)
 	union
 	{
 		HeapTupleHeaderData hdr;
-		char		data[MaxHeapTupleSize];
+		char data[MaxHeapTupleSizeV1];
 	}			tbuf;
 	HeapTupleHeader htup;
 	xl_heap_header xlhdr;
@@ -23647,7 +24039,7 @@ heap_xlog_insert(XLogReaderState *record)
 #endif
 
 		newlen = datalen - SizeOfHeapHeader;
-		Assert(datalen > SizeOfHeapHeader && newlen <= MaxHeapTupleSize);
+		Assert(datalen > SizeOfHeapHeader && newlen <= MaxHeapTupleSizeV1);
 		memcpy((char *) &xlhdr, data, SizeOfHeapHeader);
 		data += SizeOfHeapHeader;
 
@@ -23659,6 +24051,9 @@ heap_xlog_insert(XLogReaderState *record)
 			   newlen);
 		newlen += SizeofHeapTupleHeader;
 		htup->t_infomask2 = xlhdr.t_infomask2;
+#ifdef USE_PGRAC_CLUSTER
+		htup->t_infomask2 &= ~HEAP2_CLUSTER_CLEANED_MASK;
+#endif
 		htup->t_infomask = xlhdr.t_infomask;
 		htup->t_hoff = xlhdr.t_hoff;
 		/* PGRAC (stage 1.5 hardening): WAL header doesn't carry t_itl_slot_idx;
@@ -23730,7 +24125,7 @@ heap_xlog_multi_insert(XLogReaderState *record)
 	union
 	{
 		HeapTupleHeaderData hdr;
-		char		data[MaxHeapTupleSize];
+		char data[MaxHeapTupleSizeV1];
 	}			tbuf;
 	HeapTupleHeader htup;
 	uint32		newlen;
@@ -23827,7 +24222,7 @@ heap_xlog_multi_insert(XLogReaderState *record)
 			tupdata = ((char *) xlhdr) + SizeOfMultiInsertTuple;
 
 			newlen = xlhdr->datalen;
-			Assert(newlen <= MaxHeapTupleSize);
+			Assert(newlen <= MaxHeapTupleSizeV1);
 			htup = &tbuf.hdr;
 			MemSet((char *) htup, 0, SizeofHeapTupleHeader);
 			/* PG73FORMAT: get bitmap [+ padding] [+ oid] + data */
@@ -23838,6 +24233,9 @@ heap_xlog_multi_insert(XLogReaderState *record)
 
 			newlen += SizeofHeapTupleHeader;
 			htup->t_infomask2 = xlhdr->t_infomask2;
+#ifdef USE_PGRAC_CLUSTER
+			htup->t_infomask2 &= ~HEAP2_CLUSTER_CLEANED_MASK;
+#endif
 			htup->t_infomask = xlhdr->t_infomask;
 			htup->t_hoff = xlhdr->t_hoff;
 			/* PGRAC (stage 1.5 hardening): WAL multi_insert doesn't carry
@@ -23930,7 +24328,7 @@ heap_xlog_update(XLogReaderState *record, bool hot_update)
 	union
 	{
 		HeapTupleHeaderData hdr;
-		char		data[MaxHeapTupleSize];
+		char data[MaxHeapTupleSizeV1];
 	}			tbuf;
 	xl_heap_header xlhdr;
 	uint32		newlen;
@@ -24118,7 +24516,7 @@ heap_xlog_update(XLogReaderState *record, bool hot_update)
 		recdata += SizeOfHeapHeader;
 
 		tuplen = recdata_end - recdata;
-		Assert(tuplen <= MaxHeapTupleSize);
+		Assert(tuplen <= MaxHeapTupleSizeV1);
 
 		htup = &tbuf.hdr;
 		MemSet((char *) htup, 0, SizeofHeapTupleHeader);
@@ -24166,6 +24564,9 @@ heap_xlog_update(XLogReaderState *record, bool hot_update)
 
 		newlen = SizeofHeapTupleHeader + tuplen + prefixlen + suffixlen;
 		htup->t_infomask2 = xlhdr.t_infomask2;
+#ifdef USE_PGRAC_CLUSTER
+		htup->t_infomask2 &= ~HEAP2_CLUSTER_CLEANED_MASK;
+#endif
 		htup->t_infomask = xlhdr.t_infomask;
 		htup->t_hoff = xlhdr.t_hoff;
 		/* PGRAC (stage 1.5 hardening): WAL update doesn't carry

@@ -1,23 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_native_unissued_input.c
- *	  Test handling of unissued native input.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_native_unissued_input.c
- *
- * NOTES
- *	  Exercise exact unissued reservation cleanup after a previous failed
- *	  read.
- *
- *-------------------------------------------------------------------------
- */
+/* Exercise exact unissued reservation cleanup after a previous failed read. */
 #include "test_cluster_native_resident_lock_fixture.inc"
 
 /* Both inputs own an idle descriptor. Reaching a physical wait or dropping

@@ -1,23 +1,4 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_pcm_service_trace.c
- *	  Verify PCM service trace output.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_pcm_service_trace.c
- *
- * NOTES
- *	  Actual GCS observation wrappers and publisher; native service is the
- *	  boundary.
- *
- *-------------------------------------------------------------------------
- */
+/* Actual GCS observation wrappers and publisher; native service is the boundary. */
 int content_trace_fixture_main(void);
 #define main content_trace_fixture_main
 #include "test_cluster_content_trace.c"

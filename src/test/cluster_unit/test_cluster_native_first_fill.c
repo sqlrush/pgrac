@@ -1,24 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_native_first_fill.c
- *	  Test native page acquisition on the first fill.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_native_first_fill.c
- *
- * NOTES
- *	  Ordinary first-fill: actual PCM/requester/native bodies; controlled
- *	  peers, process interrupts and OS wakeups are explicit fixture
- *	  inputs.
- *
- *-------------------------------------------------------------------------
- */
+/* Ordinary first-fill: actual PCM/requester/native bodies; controlled peers,
+ * process interrupts and OS wakeups are explicit fixture inputs. */
 #define NATIVE_FIRST_FILL_COMPOSITION
 #include "test_cluster_native_wait_fixture.inc"
 #undef NATIVE_FIRST_FILL_COMPOSITION

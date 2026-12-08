@@ -1,24 +1,5 @@
-/*-------------------------------------------------------------------------
- *
- * test_thread_window_env.c
- *	  Supply backend services for single-window WAL replay.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_thread_window_env.c
- *
- * NOTES
- *	  Backend services for replay_one_window. Authority publication is
- *	  forbidden in this fixture: the only page in the dead thread's cut is
- *	  a delta.
- *
- *-------------------------------------------------------------------------
- */
+/* Backend services for replay_one_window. Authority publication is forbidden
+ * in this fixture: the only page in the dead thread's cut is a delta. */
 #include "postgres.h"
 #include "cluster/cluster_thread_recovery.h"
 #include "cluster/cluster_recovery_merge.h"

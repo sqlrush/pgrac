@@ -35,6 +35,10 @@ static ClusterSharedConfigProcess actual;
 static ClusterSharedConfigRef published;
 static TimestampTz now = 1000000;
 static unsigned polls, releases, sends, cancels, writes, member_polls, member_cancels;
+static unsigned log_count;
+static char last_log_msg[512];
+static char last_log_detail[512];
+static char last_log_hint[512];
 static bool stop, leaving, busy, publication, publication_error, signal_error;
 static bool members_available, actual_available;
 static uint64 selected_generation;
@@ -108,7 +112,8 @@ cluster_control_root_config_poll(const ClusterSharedConfigRef *prior,
 	memset(image, 0, sizeof(*image));
 	if (busy)
 		return CLUSTER_CONTROL_ROOT_LOCK_UNAVAILABLE;
-	if (selection_result != CLUSTER_CONTROL_ROOT_OK_PRIMARY)
+	if (selection_result != CLUSTER_CONTROL_ROOT_OK_PRIMARY
+		&& selection_result != CLUSTER_CONTROL_ROOT_OK_PRIMARY_DEGRADED)
 		return selection_result;
 	memset(selected, 0, sizeof(*selected));
 	selected->ref = actual.ref;
@@ -155,6 +160,54 @@ ExceptionalCondition(const char *condition, const char *file, int line)
 	printf("# %s %s:%d\n", condition, file, line);
 	abort();
 }
+bool
+errstart(int elevel, const char *domain pg_attribute_unused())
+{
+	if (elevel == LOG) {
+		log_count++;
+		return true;
+	}
+	return false;
+}
+bool
+errstart_cold(int elevel, const char *domain)
+{
+	return errstart(elevel, domain);
+}
+void
+errfinish(const char *f pg_attribute_unused(), int l pg_attribute_unused(),
+		  const char *fn pg_attribute_unused())
+{}
+int
+errmsg(const char *fmt, ...)
+{
+	va_list args;
+
+	va_start(args, fmt);
+	vsnprintf(last_log_msg, sizeof(last_log_msg), fmt, args);
+	va_end(args);
+	return 0;
+}
+int
+errdetail(const char *fmt, ...)
+{
+	va_list args;
+
+	va_start(args, fmt);
+	vsnprintf(last_log_detail, sizeof(last_log_detail), fmt, args);
+	va_end(args);
+	return 0;
+}
+int
+errhint(const char *fmt, ...)
+{
+	va_list args;
+
+	va_start(args, fmt);
+	vsnprintf(last_log_hint, sizeof(last_log_hint), fmt, args);
+	va_end(args);
+	return 0;
+}
 static void
 fixture(void)
 {
@@ -179,6 +232,10 @@ fixture(void)
 	members_available = actual_available = publication = true;
 	stop = leaving = busy = publication_error = signal_error = false;
 	polls = releases = sends = cancels = writes = member_polls = member_cancels = 0;
+	log_count = 0;
+	last_log_msg[0] = '\0';
+	last_log_detail[0] = '\0';
+	last_log_hint[0] = '\0';
 	now += 1000000;
 }
 static void
@@ -364,10 +421,55 @@ UT_TEST(missing_actual_cancels)
 	cluster_shared_config_delivery_lmon_tick();
 	UT_ASSERT(polls == 0 && writes == 0 && cancels == 1);
 }
+UT_TEST(storage_contract_unverified_logs_once_and_resets)
+{
+	fixture();
+	selection_result = CLUSTER_CONTROL_ROOT_STORAGE_CONTRACT_UNVERIFIED;
+	for (int i = 0; i < 5; i++)
+		next_tick();
+	UT_ASSERT_EQ(log_count, 1);
+	UT_ASSERT(writes == 0 && sends == 0 && member_polls == 0);
+	UT_ASSERT(strstr(last_log_detail, "STORAGE_CONTRACT_UNVERIFIED") != NULL);
+	UT_ASSERT(last_log_hint[0] != '\0');
+
+	/* Recovery via OK_PRIMARY resets the log-once gate. */
+	selection_result = CLUSTER_CONTROL_ROOT_OK_PRIMARY;
+	next_tick();
+	UT_ASSERT_EQ(writes, 1);
+	selection_result = CLUSTER_CONTROL_ROOT_STORAGE_CONTRACT_UNVERIFIED;
+	next_tick();
+	next_tick();
+	UT_ASSERT_EQ(log_count, 2);
+
+	/* Recovery via OK_PRIMARY_DEGRADED also resets the log-once gate. */
+	selection_result = CLUSTER_CONTROL_ROOT_OK_PRIMARY_DEGRADED;
+	next_tick();
+	selection_result = CLUSTER_CONTROL_ROOT_STORAGE_CONTRACT_UNVERIFIED;
+	next_tick();
+	next_tick();
+	UT_ASSERT_EQ(log_count, 3);
+
+	/* Explicit cancel resets the log-once gate as well. */
+	cluster_shared_config_delivery_lmon_cancel();
+	selection_result = CLUSTER_CONTROL_ROOT_STORAGE_CONTRACT_UNVERIFIED;
+	next_tick();
+	UT_ASSERT_EQ(log_count, 4);
+}
+UT_TEST(other_root_errors_do_not_emit_storage_contract_log)
+{
+	fixture();
+	selection_result = CLUSTER_CONTROL_ROOT_INVALID_ARGUMENT;
+	next_tick();
+	selection_result = CLUSTER_CONTROL_ROOT_STALE_TOKEN;
+	next_tick();
+	busy = true;
+	cluster_shared_config_delivery_lmon_tick();
+	UT_ASSERT_EQ(log_count, 0);
+}
 int
 main(void)
 {
-	UT_PLAN(18);
+	UT_PLAN(20);
 	UT_RUN(select_and_deliver);
 	UT_RUN(notification_is_not_application);
 	UT_RUN(failed_signal_retried);
@@ -386,6 +488,8 @@ main(void)
 	UT_RUN(no_child_census_for_notification);
 	UT_RUN(new_driver_redispatches);
 	UT_RUN(missing_actual_cancels);
+	UT_RUN(storage_contract_unverified_logs_once_and_resets);
+	UT_RUN(other_root_errors_do_not_emit_storage_contract_log);
 	UT_DONE();
 	return ut_failed_count ? 1 : 0;
 }

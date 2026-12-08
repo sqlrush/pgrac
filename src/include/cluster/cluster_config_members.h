@@ -67,6 +67,8 @@ typedef struct ClusterConfigMountProof {
 } ClusterConfigMountProof;
 
 extern ClusterConfigMountResult cluster_config_members_mount_status(void);
+extern int cluster_config_members_format_missing_peers(char *buf, size_t buflen,
+													   uint64 *admitted_mask_lo_out);
 extern void cluster_shared_config_mount_publish(const ClusterConfigMountProof *proof);
 extern bool cluster_shared_config_mount_observe(ClusterConfigMountProof *proof);
 

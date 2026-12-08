@@ -57,6 +57,7 @@
 #include "cluster/cluster_undo_segment.h"		/* UndoSegmentHeaderData */
 #include "cluster/cluster_undo_smgr.h"			/* header-bytes + block I/O */
 #include "cluster/storage/cluster_undo_alloc.h" /* CLUSTER_UNDO_SEGS_PER_INSTANCE */
+#include "cluster/storage/cluster_undo_block0.h"
 #include "cluster/storage/cluster_undo_block0_current.h"
 #include "cluster/storage/cluster_undo_xlog.h" /* cluster_undo_emit_tt_slot_commit */
 
@@ -2024,23 +2025,107 @@ cluster_tt_recovery_classify_revert(bool is_delete_record, bool record_xid_abort
 	return CLUSTER_TT_REVERT_APPLY;
 }
 
+typedef enum DurableScanReadStatus {
+	DURABLE_SCAN_READ_OK = 0,
+	DURABLE_SCAN_READ_ABSENT,
+	DURABLE_SCAN_READ_BUSY,
+	DURABLE_SCAN_READ_FAILED
+} DurableScanReadStatus;
+
 /* A failed open and the following existence probe are separate observations.
  * A complete segment may be published between them. Read that image once
  * before declaring the scan incomplete; never skip an existing unreadable
  * segment or treat the earlier absence as a terminal transaction proof. */
-static bool
-durable_scan_read_header(uint8 owner, uint32 segment_id, char block[BLCKSZ], bool *scan_complete)
+static DurableScanReadStatus
+durable_scan_read_header(uint8 owner, uint32 segment_id, bool blocking, char block[BLCKSZ])
 {
 	ClusterUndoPathIntent intent = cluster_undo_recovery_intent_for_owner(owner);
+	ClusterUndoBlock0Result result;
 
-	if (cluster_undo_smgr_read_block(intent, segment_id, owner, 0, block))
-		return true;
-	if (!cluster_undo_segment_file_exists(owner, segment_id))
-		return false;
-	if (cluster_undo_smgr_read_block(intent, segment_id, owner, 0, block))
-		return true;
-	*scan_complete = false;
-	return false;
+	/*
+	 * PGRAC: serialize block0 reads against online block0 modifiers via the
+	 * shared content lock and validate header/slot structure.  Non-blocking
+	 * passes report DURABLE_SCAN_READ_BUSY so callers can scan uncontended
+	 * segments first, resample busy segments, and finish with a blocking
+	 * shared lock; corrupt, unpublished, or unreadable existing segments
+	 * always return DURABLE_SCAN_READ_FAILED immediately.
+	 */
+	result = blocking
+				 ? cluster_undo_block0_copy_for_own_scan_blocking(owner, segment_id, intent, block)
+				 : cluster_undo_block0_copy_for_own_scan(owner, segment_id, intent, block);
+	if (result == CLUSTER_UNDO_BLOCK0_OK)
+		return DURABLE_SCAN_READ_OK;
+	if (result == CLUSTER_UNDO_BLOCK0_CAPACITY_UNAVAILABLE)
+		return blocking ? DURABLE_SCAN_READ_FAILED : DURABLE_SCAN_READ_BUSY;
+	if (result == CLUSTER_UNDO_BLOCK0_NOT_FOUND) {
+		if (!cluster_undo_segment_file_exists(owner, segment_id))
+			return DURABLE_SCAN_READ_ABSENT;
+		result = blocking ? cluster_undo_block0_copy_for_own_scan_blocking(owner, segment_id,
+																		   intent, block)
+						  : cluster_undo_block0_copy_for_own_scan(owner, segment_id, intent, block);
+		if (result == CLUSTER_UNDO_BLOCK0_OK)
+			return DURABLE_SCAN_READ_OK;
+		if (result == CLUSTER_UNDO_BLOCK0_CAPACITY_UNAVAILABLE)
+			return blocking ? DURABLE_SCAN_READ_FAILED : DURABLE_SCAN_READ_BUSY;
+	}
+	return DURABLE_SCAN_READ_FAILED;
+}
+
+static void
+durable_resolve_scan_header(const UndoSegmentHeaderData *hdr, uint32 segment_id, TransactionId xid,
+							uint32 expected_wrap, int *xid_matches, bool *match_has_valid_scn,
+							SCN *found, uint16 *matched_seg, uint16 *matched_slot,
+							uint16 *matched_wrap)
+{
+	uint16 i;
+
+	for (i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
+		const TTSlot *s = &hdr->tt_slots[i];
+
+		/* spec-4.5a G4 (F3): a known expected_wrap excludes a slot recycled
+		 * to a same-valued xid of a NEWER generation -- that exclusion turns
+		 * the dangerous false 1-match into a sound 0-match (RECYCLED, the
+		 * retention theorem then applies).  WRAP_ANY = pre-4.5a behaviour. */
+		if (s->status == (uint8)TT_SLOT_COMMITTED && s->xid == xid
+			&& (expected_wrap == CLUSTER_TT_WRAP_ANY || s->wrap == (uint16)expected_wrap)) {
+			(*xid_matches)++;
+			if (SCN_VALID(s->commit_scn)) {
+				*match_has_valid_scn = true;
+				*found = s->commit_scn;
+				/* spec-5.55 D1: capture the match identity.  segment_id is
+				 * bounded by CLUSTER_MAX_NODES * CLUSTER_UNDO_SEGS_PER_INSTANCE
+				 * = 32768 < UINT16_MAX (cluster_undo_alloc.h), so the uint16
+				 * cast never truncates.  On >1 matches the classifier returns
+				 * AMBIGUOUS_WRAP and these are NOT reported (out_* untouched
+				 * unless RESOLVED_SCN). */
+				*matched_seg = (uint16)segment_id;
+				*matched_slot = i;
+				*matched_wrap = s->wrap;
+			}
+		}
+	}
+}
+
+static void
+durable_locate_scan_header(const UndoSegmentHeaderData *header, uint32 segment_id,
+						   TransactionId xid, uint32 *matches, uint16 *matched_seg,
+						   uint16 *matched_slot, uint16 *matched_wrap, uint8 *matched_status)
+{
+	uint16 i;
+
+	for (i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
+		const TTSlot *slot = &header->tt_slots[i];
+
+		if (slot->xid != xid
+			|| (slot->status != TT_SLOT_ACTIVE && slot->status != TT_SLOT_COMMITTED
+				&& slot->status != TT_SLOT_ABORTED))
+			continue;
+		(*matches)++;
+		*matched_seg = (uint16)segment_id;
+		*matched_slot = i;
+		*matched_wrap = slot->wrap;
+		*matched_status = slot->status;
+	}
 }
 
 /*
@@ -2063,6 +2148,11 @@ cluster_tt_slot_durable_resolve_by_xid_origin(int origin_node, TransactionId xid
 	uint32 seg_lo;
 	uint32 seg_hi;
 	uint32 segment_id;
+	uint32 busy_segs[CLUSTER_UNDO_SEGS_PER_INSTANCE];
+	uint32 still_busy_segs[CLUSTER_UNDO_SEGS_PER_INSTANCE];
+	uint32 busy_count = 0;
+	uint32 still_busy_count = 0;
+	uint32 idx;
 	PGAlignedBlock blockbuf;
 	int xid_matches = 0;
 	bool match_has_valid_scn = false;
@@ -2113,37 +2203,68 @@ cluster_tt_slot_durable_resolve_by_xid_origin(int origin_node, TransactionId xid
 	 */
 	cluster_tt_durable_io_wait_start();
 	for (segment_id = seg_lo; segment_id <= seg_hi; segment_id++) {
-		UndoSegmentHeaderData *hdr;
-		uint16 i;
-
-		if (!durable_scan_read_header(owner, segment_id, blockbuf.data, &scan_complete))
-			continue;
-
-		hdr = (UndoSegmentHeaderData *)blockbuf.data;
-		for (i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
-			const TTSlot *s = &hdr->tt_slots[i];
-
-			/* spec-4.5a G4 (F3): a known expected_wrap excludes a slot recycled
-			 * to a same-valued xid of a NEWER generation -- that exclusion turns
-			 * the dangerous false 1-match into a sound 0-match (RECYCLED, the
-			 * retention theorem then applies).  WRAP_ANY = pre-4.5a behaviour. */
-			if (s->status == (uint8)TT_SLOT_COMMITTED && s->xid == xid
-				&& (expected_wrap == CLUSTER_TT_WRAP_ANY || s->wrap == (uint16)expected_wrap)) {
-				xid_matches++;
-				if (SCN_VALID(s->commit_scn)) {
-					match_has_valid_scn = true;
-					found = s->commit_scn;
-					/* spec-5.55 D1: capture the match identity.  segment_id is
-					 * bounded by CLUSTER_MAX_NODES * CLUSTER_UNDO_SEGS_PER_INSTANCE
-					 * = 32768 < UINT16_MAX (cluster_undo_alloc.h), so the uint16
-					 * cast never truncates.  On >1 matches the classifier returns
-					 * AMBIGUOUS_WRAP and these are NOT reported (out_* untouched
-					 * unless RESOLVED_SCN). */
-					matched_seg = (uint16)segment_id;
-					matched_slot = i;
-					matched_wrap = s->wrap;
-				}
-			}
+		switch (durable_scan_read_header(owner, segment_id, false, blockbuf.data)) {
+		case DURABLE_SCAN_READ_OK:
+			durable_resolve_scan_header((const UndoSegmentHeaderData *)blockbuf.data, segment_id,
+										xid, expected_wrap, &xid_matches, &match_has_valid_scn,
+										&found, &matched_seg, &matched_slot, &matched_wrap);
+			break;
+		case DURABLE_SCAN_READ_ABSENT:
+			break;
+		case DURABLE_SCAN_READ_BUSY:
+			if (busy_count < CLUSTER_UNDO_SEGS_PER_INSTANCE)
+				busy_segs[busy_count++] = segment_id;
+			else
+				scan_complete = false;
+			break;
+		case DURABLE_SCAN_READ_FAILED:
+		default:
+			scan_complete = false;
+			break;
+		}
+	}
+	/*
+	 * PGRAC: resample segments skipped due to writer content_lock contention
+	 * after finishing uncontended segments; only segments that are still
+	 * contended on pass 2 fall back to a blocking shared content_lock acquire.
+	 */
+	for (idx = 0; idx < busy_count; idx++) {
+		segment_id = busy_segs[idx];
+		switch (durable_scan_read_header(owner, segment_id, false, blockbuf.data)) {
+		case DURABLE_SCAN_READ_OK:
+			durable_resolve_scan_header((const UndoSegmentHeaderData *)blockbuf.data, segment_id,
+										xid, expected_wrap, &xid_matches, &match_has_valid_scn,
+										&found, &matched_seg, &matched_slot, &matched_wrap);
+			break;
+		case DURABLE_SCAN_READ_ABSENT:
+			break;
+		case DURABLE_SCAN_READ_BUSY:
+			if (still_busy_count < CLUSTER_UNDO_SEGS_PER_INSTANCE)
+				still_busy_segs[still_busy_count++] = segment_id;
+			else
+				scan_complete = false;
+			break;
+		case DURABLE_SCAN_READ_FAILED:
+		default:
+			scan_complete = false;
+			break;
+		}
+	}
+	for (idx = 0; idx < still_busy_count; idx++) {
+		segment_id = still_busy_segs[idx];
+		switch (durable_scan_read_header(owner, segment_id, true, blockbuf.data)) {
+		case DURABLE_SCAN_READ_OK:
+			durable_resolve_scan_header((const UndoSegmentHeaderData *)blockbuf.data, segment_id,
+										xid, expected_wrap, &xid_matches, &match_has_valid_scn,
+										&found, &matched_seg, &matched_slot, &matched_wrap);
+			break;
+		case DURABLE_SCAN_READ_ABSENT:
+			break;
+		case DURABLE_SCAN_READ_BUSY:
+		case DURABLE_SCAN_READ_FAILED:
+		default:
+			scan_complete = false;
+			break;
 		}
 	}
 	cluster_tt_durable_io_wait_end();
@@ -2170,6 +2291,11 @@ cluster_tt_slot_durable_locate_any_by_xid_origin(int origin_node, TransactionId 
 	uint32 seg_lo;
 	uint32 seg_hi;
 	uint32 segment_id;
+	uint32 busy_segs[CLUSTER_UNDO_SEGS_PER_INSTANCE];
+	uint32 still_busy_segs[CLUSTER_UNDO_SEGS_PER_INSTANCE];
+	uint32 busy_count = 0;
+	uint32 still_busy_count = 0;
+	uint32 idx;
 	PGAlignedBlock blockbuf;
 	uint32 matches = 0;
 	bool scan_complete = true;
@@ -2186,24 +2312,63 @@ cluster_tt_slot_durable_locate_any_by_xid_origin(int origin_node, TransactionId 
 	cluster_tt_durable_count_by_xid_scan();
 	cluster_tt_durable_io_wait_start();
 	for (segment_id = seg_lo; segment_id <= seg_hi; segment_id++) {
-		const UndoSegmentHeaderData *header;
-		uint16 i;
-
-		if (!durable_scan_read_header(owner, segment_id, blockbuf.data, &scan_complete))
-			continue;
-		header = (const UndoSegmentHeaderData *)blockbuf.data;
-		for (i = 0; i < TT_SLOTS_PER_SEGMENT; i++) {
-			const TTSlot *slot = &header->tt_slots[i];
-
-			if (slot->xid != xid
-				|| (slot->status != TT_SLOT_ACTIVE && slot->status != TT_SLOT_COMMITTED
-					&& slot->status != TT_SLOT_ABORTED))
-				continue;
-			matches++;
-			matched_seg = (uint16)segment_id;
-			matched_slot = i;
-			matched_wrap = slot->wrap;
-			matched_status = slot->status;
+		switch (durable_scan_read_header(owner, segment_id, false, blockbuf.data)) {
+		case DURABLE_SCAN_READ_OK:
+			durable_locate_scan_header((const UndoSegmentHeaderData *)blockbuf.data, segment_id,
+									   xid, &matches, &matched_seg, &matched_slot, &matched_wrap,
+									   &matched_status);
+			break;
+		case DURABLE_SCAN_READ_ABSENT:
+			break;
+		case DURABLE_SCAN_READ_BUSY:
+			if (busy_count < CLUSTER_UNDO_SEGS_PER_INSTANCE)
+				busy_segs[busy_count++] = segment_id;
+			else
+				scan_complete = false;
+			break;
+		case DURABLE_SCAN_READ_FAILED:
+		default:
+			scan_complete = false;
+			break;
+		}
+	}
+	for (idx = 0; idx < busy_count; idx++) {
+		segment_id = busy_segs[idx];
+		switch (durable_scan_read_header(owner, segment_id, false, blockbuf.data)) {
+		case DURABLE_SCAN_READ_OK:
+			durable_locate_scan_header((const UndoSegmentHeaderData *)blockbuf.data, segment_id,
+									   xid, &matches, &matched_seg, &matched_slot, &matched_wrap,
+									   &matched_status);
+			break;
+		case DURABLE_SCAN_READ_ABSENT:
+			break;
+		case DURABLE_SCAN_READ_BUSY:
+			if (still_busy_count < CLUSTER_UNDO_SEGS_PER_INSTANCE)
+				still_busy_segs[still_busy_count++] = segment_id;
+			else
+				scan_complete = false;
+			break;
+		case DURABLE_SCAN_READ_FAILED:
+		default:
+			scan_complete = false;
+			break;
+		}
+	}
+	for (idx = 0; idx < still_busy_count; idx++) {
+		segment_id = still_busy_segs[idx];
+		switch (durable_scan_read_header(owner, segment_id, true, blockbuf.data)) {
+		case DURABLE_SCAN_READ_OK:
+			durable_locate_scan_header((const UndoSegmentHeaderData *)blockbuf.data, segment_id,
+									   xid, &matches, &matched_seg, &matched_slot, &matched_wrap,
+									   &matched_status);
+			break;
+		case DURABLE_SCAN_READ_ABSENT:
+			break;
+		case DURABLE_SCAN_READ_BUSY:
+		case DURABLE_SCAN_READ_FAILED:
+		default:
+			scan_complete = false;
+			break;
 		}
 	}
 	cluster_tt_durable_io_wait_end();
@@ -2271,12 +2436,14 @@ cluster_undo_segment_tt_header_scan_pass(uint32 segment_id, uint8 owner_instance
 
 	Assert(stats != NULL);
 
-	/* Whole-block read mirrors the by-xid scan shape (one smgr surface). */
+	/* Whole-block read mirrors the by-xid scan shape (serialized block0 copy). */
 	cluster_undo_cleaner_scan_wait_start();
-	if (!cluster_undo_smgr_read_block(cluster_undo_recovery_intent_for_owner(owner_instance),
-									  segment_id, owner_instance, 0, block.data)) {
+	if (cluster_undo_block0_copy_for_own_scan(
+			owner_instance, segment_id, cluster_undo_recovery_intent_for_owner(owner_instance),
+			block.data)
+		!= CLUSTER_UNDO_BLOCK0_OK) {
 		cluster_undo_cleaner_scan_wait_end();
-		return false; /* absent / I/O: caller counts and moves on */
+		return false; /* absent / busy / corrupt: caller counts and moves on */
 	}
 	hdr = (const UndoSegmentHeaderData *)block.data;
 	cluster_undo_cleaner_scan_wait_end();

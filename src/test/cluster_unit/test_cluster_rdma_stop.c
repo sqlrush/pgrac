@@ -79,8 +79,8 @@ cluster_ic_rdma_stats_note_recv(int32 peer, uint64 bytes, bool rdma)
 {}
 
 ClusterICEnvelopeVerifyResult
-cluster_ic_envelope_verify(const ClusterICEnvelope *env, const void *payload, uint32 payload_len,
-						   uint32 self, int32 peer)
+cluster_ic_envelope_accept_and_observe(const ClusterICEnvelope *env, const void *payload,
+									   uint32 payload_len, uint32 self, int32 peer)
 {
 	return CLUSTER_IC_ENVELOPE_OK;
 }

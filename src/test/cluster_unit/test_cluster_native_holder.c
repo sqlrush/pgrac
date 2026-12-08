@@ -2732,6 +2732,498 @@ UT_TEST(test_frozen_resident_round_requires_unissued_base_and_empty_head)
 	}
 }
 
+#define TEST_RX_BOOTSTRAP_PHASE_EMPTY UINT8_C(0)
+#define TEST_RX_BOOTSTRAP_PHASE_REQUEST_DISPATCHED UINT8_C(1)
+#define TEST_RX_BOOTSTRAP_PHASE_TERMINAL_X_CACHED UINT8_C(4)
+
+static void
+holder_install_standalone_terminal_x(HolderFixture *f, struct StopPcmEntryLayout *entry,
+									 uint64 formation, uint64 session, uint64 r4_gen,
+									 uint64 ownership_gen)
+{
+	ClusterPcmResourceXBootstrapRound *round = &entry->resource_x_bootstrap_round;
+	const ResourceXDecodedAcquireDecision *decision = &f->block.body.acquire_decision;
+	ResourceXAssertion assertion;
+	uint64 grant_gen = decision->holders[cluster_node_id].grant_generation;
+
+	UT_ASSERT(resource_x_assertion_init(&f->block.common.logical_assertion.resource,
+										cluster_node_id, &assertion));
+	UT_ASSERT(grant_gen > 1);
+	memset(round, 0, sizeof(*round));
+	round->phase = TEST_RX_BOOTSTRAP_PHASE_TERMINAL_X_CACHED;
+	round->current_master_node = cluster_node_id;
+	round->resource_formation = formation;
+	round->master_session_incarnation = session;
+	round->r4_record_generation = r4_gen;
+	round->requester_sender_connection_generation = 1;
+	round->master_ingress_connection_generation = 1;
+	round->highest_attempt_floor = 1;
+	round->request.logical_assertion = assertion;
+	round->request.resource_formation = formation;
+	round->request.master_session_incarnation = session;
+	round->request.assertion_sequence = 1;
+	round->request.action_node = cluster_node_id;
+	round->request.observed_mode = PCM_STATE_N;
+	round->request.target_mode = PCM_STATE_X;
+	round->request.sender_connection_generation = 1;
+	round->accepted_base = grant_gen - 1;
+	round->terminal_authority_generation = grant_gen;
+	round->cached_ownership_generation = ownership_gen;
+	round->terminal_ref.assertion = assertion;
+	round->terminal_ref.formation = formation;
+	round->terminal_ref.acquisition_generation = 1;
+	entry->resource_x_retired_acquisition_generation = 1;
+}
+
+typedef struct HolderSleepWakeCtx {
+	HolderFixture *f;
+	struct StopPcmEntryLayout *entry;
+	const ResourceXDecodedFrame *settlement;
+	const ClusterPcmOwnSnapshot *pending_revoking;
+	const ClusterPcmOwnSnapshot *completed_quiet;
+	bool handoff_mode;
+	bool ran;
+	uint32 observed_wait_refs;
+	int observed_lwlock_depth;
+} HolderSleepWakeCtx;
+
+static HolderSleepWakeCtx *holder_sleep_wake_ctx;
+
+static void
+holder_sleep_complete_terminator(ConditionVariable *cv, long timeout, uint32 event)
+{
+	HolderSleepWakeCtx *ctx = holder_sleep_wake_ctx;
+
+	(void)timeout;
+	(void)event;
+	UT_ASSERT(ctx != NULL);
+	UT_ASSERT(cv == &ctx->entry->wait_cv);
+	UT_ASSERT(fake_cv_prepared);
+	ctx->ran = true;
+	ctx->observed_wait_refs = pg_atomic_read_u32(&ctx->entry->wait_refcount);
+	ctx->observed_lwlock_depth = fake_lwlock_depth;
+	fake_cv_sleep_hook = NULL;
+	if (ctx->handoff_mode) {
+		HOLDER_EQ(
+			cluster_pcm_lock_resource_x_acquire_s_source_handoff_exact(
+				&ctx->f->block, cluster_node_id, 0, ctx->pending_revoking, ctx->completed_quiet),
+			RESOURCE_X_APPLY_APPLIED);
+		return;
+	}
+	/* Arrival before send callbacks complete parks in settlement_retry,
+	 * then replay after callbacks closes TERMINAL_X_CACHED and broadcasts. */
+	HOLDER_EQ(
+		cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(ctx->settlement, 0, 61),
+		RESOURCE_X_APPLY_LOCAL_WAIT);
+	UT_ASSERT_EQ(ctx->f->master.state->settlement_retry.pending, 1);
+	UT_ASSERT_EQ(ctx->entry->resource_x_bootstrap_round.phase,
+				 TEST_RX_BOOTSTRAP_PHASE_TERMINAL_X_CACHED);
+	HOLDER_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&ctx->f->work,
+																	  RESOURCE_X_APPLY_APPLIED),
+			  RESOURCE_X_APPLY_APPLIED);
+	holder_send_control(ctx->f, false, true);
+	holder_send_control(ctx->f, true, true);
+	HOLDER_EQ(
+		cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(ctx->settlement, 0, 61),
+		RESOURCE_X_APPLY_APPLIED);
+}
+
+UT_TEST(test_standalone_terminal_x_terminator_mismatch_refuses_wait_no_orphan_hang)
+{
+	static const char *const case_names[] = {
+		"terminal_authority_mismatch",
+		"r4_record_generation_mismatch",
+		"request_master_session_mismatch",
+		"delivery_target_nonzero_tail",
+		"round_send_pending",
+		"revoking_without_source_drain",
+		"retired_authority_already_consumed",
+		"completed_retry_matches_current_pair",
+		"pi_rebuild_observation_pending",
+		"holder_pi_first_nonempty",
+	};
+	unsigned idx;
+
+	for (idx = 0; idx < lengthof(case_names); idx++) {
+		HolderFixture f;
+		ResourceXDecodedFrame dispatch, settlement;
+		ResourceXCallerWitness caller = { 0 };
+		ResourceXAssertion assertion;
+		ResourceXAcquisitionRef terminal;
+		ClusterPcmOwnSnapshot observed;
+		struct StopPcmEntryLayout *entry;
+		ClusterPcmResourceXBootstrapRound *round;
+		ClusterPcmResourceXMasterState *state;
+		uint64 formation, session, r4_gen, caller_r4, grant_gen;
+		int sleeps;
+		bool ok = holder_start_target(&f, PCM_STATE_X, PCM_STATE_X);
+
+		UT_ASSERT(ok);
+		if (!ok)
+			return;
+		entry = hash_search((HTAB *)&fake_pcm_htab_token,
+							&f.block.common.logical_assertion.resource, HASH_FIND, NULL);
+		UT_ASSERT(entry != NULL);
+		if (entry == NULL)
+			return;
+		round = &entry->resource_x_bootstrap_round;
+		state = f.master.state;
+		formation = f.block.common.resource_formation;
+		session = f.block.common.master_session_incarnation;
+		r4_gen = f.block.body.acquire_decision.episode.r4_generation;
+		caller_r4 = r4_gen;
+		grant_gen = f.block.body.acquire_decision.holders[cluster_node_id].grant_generation;
+		UT_ASSERT(resource_x_assertion_init(&f.block.common.logical_assertion.resource,
+											cluster_node_id, &assertion));
+		holder_install_standalone_terminal_x(&f, entry, formation, session, r4_gen, 901);
+		HOLDER_EQ(holder_capture(&f), RESOURCE_X_APPLY_APPLIED);
+		HOLDER_EQ(holder_finish(&f), RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT(holder_control_settlement(&f, &settlement, RESOURCE_X_OUTCOME_OK));
+		if (idx == 6 || idx == 7) {
+			HOLDER_EQ(cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(&settlement,
+																					   0, 61),
+					  RESOURCE_X_APPLY_LOCAL_WAIT);
+			UT_ASSERT_EQ(state->settlement_retry.pending, 1);
+		}
+		HOLDER_EQ(cluster_pcm_lock_resource_x_source_drain_complete_exact(&f.work,
+																		  RESOURCE_X_APPLY_APPLIED),
+				  RESOURCE_X_APPLY_APPLIED);
+		holder_send_control(&f, false, true);
+		holder_send_control(&f, true, true);
+		UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf, &observed), CLUSTER_PCM_OWN_OK);
+
+		switch (idx) {
+		case 0:
+			round->terminal_authority_generation = grant_gen + 1;
+			break;
+		case 1:
+			round->r4_record_generation = r4_gen + 1;
+			caller_r4 = r4_gen + 1;
+			break;
+		case 2:
+			round->request.master_session_incarnation = session + 1;
+			break;
+		case 3:
+			round->delivery_target.generation = 1;
+			break;
+		case 4:
+			round->send.pending = 1;
+			break;
+		case 5:
+			state->pi_carrier.completed.flags = PCM_OWN_FLAG_REVOKING;
+			break;
+		case 6:
+			state->settlement_retry.pending = 0;
+			state->settlement_retry.peer_generation = 60;
+			state->settlement_retry.retired_authority = f.block.common.authority_generation;
+			state->settlement_retry.retired_resource_binding
+				= f.block.body.acquire_decision.resource_binding;
+			state->settlement_retry.retired_formation = formation;
+			state->settlement_retry.retired_master_session = session;
+			state->settlement_retry.retired_master = cluster_node_id;
+			break;
+		case 7:
+			state->settlement_retry.pending = 0;
+			break;
+		case 8:
+			pi_service_blocked = true;
+			pi_rebuild_observation_pending = true;
+			break;
+		case 9:
+			state->holder_pi_first.source_flags = 1;
+			break;
+		}
+
+		/* Prove the real terminator rejects this state: cover stays open,
+		 * transport_refs stays 1, and wait_cv receives zero broadcasts. */
+		{
+			ResourceXApplyResult term_res;
+			ClusterPcmResourceXBootstrapRound saved_round = *round;
+			ClusterPcmResourceXSettlementRetry saved_retry = state->settlement_retry;
+			ClusterPcmResourceXHolderStatusIntent saved_intent = state->holder_status_intent;
+
+			fake_cv_watch = &entry->wait_cv;
+			fake_cv_watch_broadcasts = 0;
+			term_res = cluster_pcm_lock_resource_x_acquire_read_source_settlement_exact(&settlement,
+																						0, 61);
+			fake_cv_watch = NULL;
+			UT_ASSERT(term_res != RESOURCE_X_APPLY_APPLIED);
+			UT_ASSERT_EQ(round->phase, TEST_RX_BOOTSTRAP_PHASE_TERMINAL_X_CACHED);
+			UT_ASSERT_EQ(state->pi_carrier.transport_refs, 1);
+			UT_ASSERT_EQ(fake_cv_watch_broadcasts, 0);
+			*round = saved_round;
+			state->settlement_retry = saved_retry;
+			state->holder_status_intent = saved_intent;
+		}
+
+		/* Every mismatch must fail closed immediately with zero wait_cv sleeps. */
+		sleeps = fake_cv_sleep_count;
+		{
+			ResourceXApplyResult inv_res;
+			ResourceXBootstrapRoundAction step_act;
+			ResourceXApplyResult wait_res;
+
+			inv_res = cluster_pcm_lock_resource_x_bootstrap_round_invalidate_ownership_loss_exact(
+				&assertion, cluster_node_id, formation, session, caller_r4, 1, 1, 1000, &observed);
+			step_act = cluster_pcm_lock_resource_x_bootstrap_round_step_observed_exact(
+				&assertion, cluster_node_id, formation, session, caller_r4, 1, 1,
+				fake_pcm_clock_us + 5000000, 5000000, fake_pcm_clock_us, 1000, 0, 0, true, true,
+				false, 0, &caller, &observed, &dispatch, &terminal);
+			wait_res = cluster_pcm_lock_resource_x_predecessor_wait_exact(
+				&request_buf.tag, cluster_node_id, session, formation, 0,
+				fake_pcm_clock_us + 5000000, 2000);
+			if (inv_res != RESOURCE_X_APPLY_RECOVERY_BLOCKED
+				|| step_act != RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED
+				|| wait_res != RESOURCE_X_APPLY_RECOVERY_BLOCKED || fake_cv_sleep_count != sleeps)
+				printf("# mismatch[%u]=%s inv=%d step=%d wait=%d sleeps_delta=%d\n", idx,
+					   case_names[idx], (int)inv_res, (int)step_act, (int)wait_res,
+					   fake_cv_sleep_count - sleeps);
+			UT_ASSERT_EQ(inv_res, RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+			UT_ASSERT_EQ(step_act, RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+			UT_ASSERT_EQ(wait_res, RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+			UT_ASSERT_EQ(fake_cv_sleep_count, sleeps);
+		}
+		pi_service_blocked = false;
+		pi_rebuild_observation_pending = false;
+	}
+}
+
+UT_TEST(test_standalone_terminal_x_waits_and_wakes_on_real_settlement_broadcast)
+{
+	HolderFixture f;
+	ResourceXDecodedFrame dispatch, settlement;
+	ResourceXCallerWitness caller = { 0 };
+	ResourceXAssertion assertion;
+	ResourceXReconfigToken freeze;
+	ClusterPcmOwnSnapshot observed, pending_revoking, completed_quiet, mutated;
+	struct StopPcmEntryLayout *entry;
+	ClusterPcmResourceXBootstrapRound *round;
+	ClusterPcmResourceXMasterState *state;
+	HolderSleepWakeCtx wake_ctx;
+	uint64 formation, session, r4_gen, saved_native_gen;
+	uint8 saved_transport_refs, saved_phase;
+	int sleeps;
+	bool ok = holder_start_target(&f, PCM_STATE_X, PCM_STATE_X);
+
+	UT_ASSERT(ok);
+	if (!ok)
+		return;
+	entry = hash_search((HTAB *)&fake_pcm_htab_token, &f.block.common.logical_assertion.resource,
+						HASH_FIND, NULL);
+	UT_ASSERT(entry != NULL);
+	if (entry == NULL)
+		return;
+	round = &entry->resource_x_bootstrap_round;
+	state = f.master.state;
+	formation = f.block.common.resource_formation;
+	session = f.block.common.master_session_incarnation;
+	r4_gen = f.block.body.acquire_decision.episode.r4_generation;
+	UT_ASSERT(resource_x_assertion_init(&f.block.common.logical_assertion.resource, cluster_node_id,
+										&assertion));
+
+	holder_install_standalone_terminal_x(&f, entry, formation, session, r4_gen, 901);
+	HOLDER_EQ(holder_capture(&f), RESOURCE_X_APPLY_APPLIED);
+	HOLDER_EQ(holder_finish(&f), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT_EQ(request_buf.pcm_state, PCM_STATE_N);
+	UT_ASSERT_EQ(request_buf.buffer_type, BUF_TYPE_PI);
+	UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), 902);
+	UT_ASSERT_EQ(cluster_pcm_own_flags_get(0), 0);
+	UT_ASSERT_EQ(round->phase, TEST_RX_BOOTSTRAP_PHASE_TERMINAL_X_CACHED);
+	UT_ASSERT_EQ(state->pi_carrier.transport_refs, 1);
+	UT_ASSERT(entry->resource_x_source_drain.r4_record_generation != 0);
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf, &observed), CLUSTER_PCM_OWN_OK);
+
+	/* 1. Microsecond REVOKING window while local source_drain is still active:
+	 * waiting is admitted and woken by real handoff_exact wait_cv broadcast. */
+	completed_quiet = state->pi_carrier.completed;
+	pending_revoking = completed_quiet;
+	pending_revoking.flags = PCM_OWN_FLAG_REVOKING;
+	state->pi_carrier.completed = pending_revoking;
+	HOLDER_EQ(cluster_pcm_lock_resource_x_bootstrap_round_invalidate_ownership_loss_exact(
+				  &assertion, cluster_node_id, formation, session, r4_gen, 1, 1, 1000, &observed),
+			  RESOURCE_X_APPLY_LOCAL_WAIT);
+	UT_ASSERT_EQ(undo_observe(&f, formation, session, 5000000, &caller, &dispatch),
+				 RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT);
+	memset(&wake_ctx, 0, sizeof(wake_ctx));
+	wake_ctx.f = &f;
+	wake_ctx.entry = entry;
+	wake_ctx.pending_revoking = &pending_revoking;
+	wake_ctx.completed_quiet = &completed_quiet;
+	wake_ctx.handoff_mode = true;
+	holder_sleep_wake_ctx = &wake_ctx;
+	fake_cv_watch = &entry->wait_cv;
+	fake_cv_watch_broadcasts = 0;
+	sleeps = fake_cv_sleep_count;
+	fake_cv_sleep_hook = holder_sleep_complete_terminator;
+	HOLDER_EQ(cluster_pcm_lock_resource_x_predecessor_wait_exact(&request_buf.tag, cluster_node_id,
+																 session, formation, 0,
+																 fake_pcm_clock_us + 5000000, 2000),
+			  RESOURCE_X_APPLY_APPLIED);
+	fake_cv_watch = NULL;
+	holder_sleep_wake_ctx = NULL;
+	UT_ASSERT(wake_ctx.ran);
+	UT_ASSERT_EQ(wake_ctx.observed_wait_refs, 1);
+	UT_ASSERT_EQ(wake_ctx.observed_lwlock_depth, 0);
+	UT_ASSERT_EQ(fake_cv_sleep_count, sleeps + 1);
+	UT_ASSERT(fake_cv_watch_broadcasts > 0);
+	UT_ASSERT_EQ(state->pi_carrier.completed.flags, 0);
+
+	/* 2. Negative physical / carrier mutations must stay fail-closed. */
+	mutated = observed;
+	mutated.buffer_type = BUF_TYPE_CURRENT;
+	HOLDER_EQ(cluster_pcm_lock_resource_x_bootstrap_round_invalidate_ownership_loss_exact(
+				  &assertion, cluster_node_id, formation, session, r4_gen, 1, 1, 1000, &mutated),
+			  RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+
+	mutated = observed;
+	mutated.semantic_buf_state |= BM_IO_ERROR;
+	HOLDER_EQ(cluster_pcm_lock_resource_x_bootstrap_round_invalidate_ownership_loss_exact(
+				  &assertion, cluster_node_id, formation, session, r4_gen, 1, 1, 1000, &mutated),
+			  RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+
+	mutated = observed;
+	mutated.generation = 903;
+	HOLDER_EQ(cluster_pcm_lock_resource_x_bootstrap_round_invalidate_ownership_loss_exact(
+				  &assertion, cluster_node_id, formation, session, r4_gen, 1, 1, 1000, &mutated),
+			  RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+
+	saved_native_gen = state->holder_acquire_s_native.generation;
+	state->holder_acquire_s_native.generation = 900;
+	HOLDER_EQ(cluster_pcm_lock_resource_x_bootstrap_round_invalidate_ownership_loss_exact(
+				  &assertion, cluster_node_id, formation, session, r4_gen, 1, 1, 1000, &observed),
+			  RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+	state->holder_acquire_s_native.generation = saved_native_gen;
+
+	saved_transport_refs = state->pi_carrier.transport_refs;
+	state->pi_carrier.transport_refs = 0;
+	HOLDER_EQ(cluster_pcm_lock_resource_x_bootstrap_round_invalidate_ownership_loss_exact(
+				  &assertion, cluster_node_id, formation, session, r4_gen, 1, 1, 1000, &observed),
+			  RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+	state->pi_carrier.transport_refs = saved_transport_refs;
+
+	/* 3. Concurrent progression to REQUEST_DISPATCHED returns DUPLICATE (0 sleeps),
+	 * never misclassifying a completed handoff as RECOVERY_BLOCKED. */
+	saved_phase = round->phase;
+	round->phase = TEST_RX_BOOTSTRAP_PHASE_REQUEST_DISPATCHED;
+	sleeps = fake_cv_sleep_count;
+	HOLDER_EQ(cluster_pcm_lock_resource_x_predecessor_wait_exact(&request_buf.tag, cluster_node_id,
+																 session, formation, 0,
+																 fake_pcm_clock_us + 5000000, 2000),
+			  RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(fake_cv_sleep_count, sleeps);
+	round->phase = saved_phase;
+
+	/* 4. Main settlement window: waiter sleeps on wait_cv with entry_lock
+	 * released; during sleep SOURCE_SETTLEMENT_V2 parks in settlement_retry
+	 * then closes TERMINAL_X_CACHED -> EMPTY and broadcasts wait_cv. */
+	UT_ASSERT(holder_control_settlement(&f, &settlement, RESOURCE_X_OUTCOME_OK));
+	UT_ASSERT_EQ(undo_observe(&f, formation, session, 5000000, &caller, &dispatch),
+				 RESOURCE_X_BOOTSTRAP_ROUND_PREDECESSOR_WAIT);
+	UT_ASSERT_EQ(caller.joined_request.assertion_sequence, 0);
+	UT_ASSERT_EQ(dispatch.kind, 0);
+	memset(&wake_ctx, 0, sizeof(wake_ctx));
+	wake_ctx.f = &f;
+	wake_ctx.entry = entry;
+	wake_ctx.settlement = &settlement;
+	wake_ctx.handoff_mode = false;
+	holder_sleep_wake_ctx = &wake_ctx;
+	fake_cv_watch = &entry->wait_cv;
+	fake_cv_watch_broadcasts = 0;
+	sleeps = fake_cv_sleep_count;
+	fake_cv_sleep_hook = holder_sleep_complete_terminator;
+	HOLDER_EQ(cluster_pcm_lock_resource_x_predecessor_wait_exact(&request_buf.tag, cluster_node_id,
+																 session, formation, 0,
+																 fake_pcm_clock_us + 5000000, 2000),
+			  RESOURCE_X_APPLY_APPLIED);
+	fake_cv_watch = NULL;
+	holder_sleep_wake_ctx = NULL;
+	UT_ASSERT(wake_ctx.ran);
+	UT_ASSERT_EQ(wake_ctx.observed_wait_refs, 1);
+	UT_ASSERT_EQ(wake_ctx.observed_lwlock_depth, 0);
+	UT_ASSERT_EQ(fake_cv_sleep_count, sleeps + 1);
+	UT_ASSERT(fake_cv_watch_broadcasts > 0);
+	UT_ASSERT(!fake_cv_prepared);
+	UT_ASSERT_EQ(round->phase, TEST_RX_BOOTSTRAP_PHASE_EMPTY);
+	UT_ASSERT_EQ(round->cancelled_attempt_floor, 1);
+	UT_ASSERT_EQ(state->pi_carrier.transport_refs, 0);
+
+	/* Finish ACK callback and verify fresh attempt 2 dispatches cleanly. */
+	holder_send_control(&f, false, true);
+	sleeps = fake_cv_sleep_count;
+	HOLDER_EQ(cluster_pcm_lock_resource_x_predecessor_wait_exact(&request_buf.tag, cluster_node_id,
+																 session, formation, 0,
+																 fake_pcm_clock_us + 5000000, 2000),
+			  RESOURCE_X_APPLY_DUPLICATE);
+	UT_ASSERT_EQ(fake_cv_sleep_count, sleeps);
+	UT_ASSERT_EQ(undo_observe(&f, formation, session, 5000000, &caller, &dispatch),
+				 RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
+	UT_ASSERT_EQ(dispatch.common.assertion_sequence, 2);
+
+	/* 5. Reconfig / R4 gate freeze terminates waiting immediately with STALE. */
+	ok = holder_start_target(&f, PCM_STATE_X, PCM_STATE_X);
+	UT_ASSERT(ok);
+	if (!ok)
+		return;
+	entry = hash_search((HTAB *)&fake_pcm_htab_token, &f.block.common.logical_assertion.resource,
+						HASH_FIND, NULL);
+	UT_ASSERT(entry != NULL);
+	if (entry == NULL)
+		return;
+	formation = f.block.common.resource_formation;
+	session = f.block.common.master_session_incarnation;
+	r4_gen = f.block.body.acquire_decision.episode.r4_generation;
+	holder_install_standalone_terminal_x(&f, entry, formation, session, r4_gen, 901);
+	HOLDER_EQ(holder_capture(&f), RESOURCE_X_APPLY_APPLIED);
+	HOLDER_EQ(holder_finish(&f), RESOURCE_X_APPLY_APPLIED);
+	UT_ASSERT(cluster_resource_x_reconfig_cutover_begin_native_exact(&freeze));
+	sleeps = fake_cv_sleep_count;
+	HOLDER_EQ(cluster_pcm_lock_resource_x_predecessor_wait_exact(&request_buf.tag, cluster_node_id,
+																 session, formation, 0,
+																 fake_pcm_clock_us + 5000000, 2000),
+			  RESOURCE_X_APPLY_STALE);
+	UT_ASSERT_EQ(fake_cv_sleep_count, sleeps);
+}
+
+UT_TEST(test_standalone_terminal_x_without_source_predecessor_stays_fail_closed)
+{
+	HolderFixture f;
+	ResourceXDecodedFrame dispatch;
+	ResourceXCallerWitness caller = { 0 };
+	ResourceXAssertion assertion;
+	ClusterPcmOwnSnapshot observed;
+	struct StopPcmEntryLayout *entry;
+	uint64 formation, session, r4_gen;
+	bool ok = holder_stage_role(&f, PCM_STATE_X, PCM_STATE_X, 0);
+
+	UT_ASSERT(ok);
+	if (!ok)
+		return;
+	entry = hash_search((HTAB *)&fake_pcm_htab_token, &f.block.common.logical_assertion.resource,
+						HASH_FIND, NULL);
+	UT_ASSERT(entry != NULL);
+	if (entry == NULL)
+		return;
+	formation = f.block.common.resource_formation;
+	session = f.block.common.master_session_incarnation;
+	r4_gen = f.block.body.acquire_decision.episode.r4_generation;
+	UT_ASSERT(resource_x_assertion_init(&f.block.common.logical_assertion.resource, cluster_node_id,
+										&assertion));
+	holder_install_standalone_terminal_x(&f, entry, formation, session, r4_gen, 901);
+
+	request_buf.pcm_state = PCM_STATE_N;
+	request_buf.buffer_type = BUF_TYPE_PI;
+	pg_atomic_write_u64(&request_own.generation, 902);
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&request_buf, &observed), CLUSTER_PCM_OWN_OK);
+	HOLDER_EQ(cluster_pcm_lock_resource_x_bootstrap_round_invalidate_ownership_loss_exact(
+				  &assertion, cluster_node_id, formation, session, r4_gen, 1, 1, 1000, &observed),
+			  RESOURCE_X_APPLY_RECOVERY_BLOCKED);
+	UT_ASSERT_EQ(undo_observe(&f, formation, session, 5000000, &caller, &dispatch),
+				 RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
+	UT_ASSERT(strstr(fake_round_detail, "fail_branch=P6") != NULL);
+	UT_ASSERT_EQ(entry->resource_x_bootstrap_round.phase,
+				 TEST_RX_BOOTSTRAP_PHASE_TERMINAL_X_CACHED);
+}
+
 static void test_legacy_status_is_passive_and_retires_with_original_mapping(void);
 static void test_legacy_control_runs_real_holder_and_replays_only_committed_status(void);
 static void test_legacy_selected_s_loan_keeps_PI_until_exact_settlement(void);
@@ -2744,7 +3236,10 @@ int
 main(void)
 #endif
 {
-	UT_PLAN(62);
+	UT_PLAN(65);
+	UT_RUN(test_standalone_terminal_x_terminator_mismatch_refuses_wait_no_orphan_hang);
+	UT_RUN(test_standalone_terminal_x_waits_and_wakes_on_real_settlement_broadcast);
+	UT_RUN(test_standalone_terminal_x_without_source_predecessor_stays_fail_closed);
 	UT_RUN(test_frozen_resident_round_requires_unissued_base_and_empty_head);
 	UT_RUN(test_clean_share_empty_retry_waits);
 	UT_RUN(test_clean_share_matching_pending_receipt_waits);

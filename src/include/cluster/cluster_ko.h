@@ -246,6 +246,16 @@ extern bool cluster_ko_directory_drop_committed_v3(RelFileLocator locator);
 /* Stronger than committed: original entered directory calls have drained.
  * Read outside PCM locks; immutable until shared-state reinitialization. */
 extern bool cluster_ko_directory_drop_retired_v3(RelFileLocator locator);
+/* Exact (locator, incarnation, namespace) retirement query for CTRC drop
+ * discharge. Fails closed on zero incarnation, missing namespace, or chain
+ * corruption. Reports whether SPACE TOMBSTONED has been proven on disk. */
+extern bool cluster_ko_directory_drop_retired_identity_v4(RelFileLocator locator,
+														  const uint8 incarnation[16],
+														  bool *space_tombstoned_out);
+/* Monotonically caches false->true SPACE TOMBSTONED/unlinked-empty disk proof
+ * for a retired (locator, incarnation) identity after peer disk verification. */
+extern bool cluster_ko_directory_drop_mark_space_tombstoned_v4(RelFileLocator locator,
+															   const uint8 incarnation[16]);
 /* Dead local bytes/PI only: peer retirement or this backend's exact committed
  * origin discard window. Read outside buffer/PCM locks. Not I/O authority,
  * directory retirement, final SPACE or a completed native deletion. */

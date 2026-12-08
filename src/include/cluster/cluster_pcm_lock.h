@@ -444,9 +444,10 @@ typedef struct PcmGrdProtocolDebtStats {
 	uint64 local_owner_entry_count;
 	uint64 evicting_entry_count;
 	uint64 invalid_entry_count;
+	uint64 retire_pending_entry_count;
 } PcmGrdProtocolDebtStats;
 
-StaticAssertDecl(sizeof(PcmGrdProtocolDebtStats) == 7 * sizeof(uint64),
+StaticAssertDecl(sizeof(PcmGrdProtocolDebtStats) == 8 * sizeof(uint64),
 				 "PcmGrdProtocolDebtStats must remain a fixed read-only gauge cohort");
 
 /* First refusing source-site and its original locked values. Pure diagnostics,

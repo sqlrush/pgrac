@@ -47,6 +47,7 @@
 #include <unistd.h>
 
 #include "cluster/cluster_cf_enqueue.h"
+#include "cluster/cluster_cf_storage.h"
 #include "cluster/cluster_cssd.h"
 #include "cluster/cluster_guc.h"
 #include "cluster/cluster_grd.h"
@@ -167,6 +168,12 @@ static bool phase4_capture_fatal = false;
 static int phase4_last_elevel = 0;
 static int phase4_last_sqlstate;
 static char phase4_last_error[512];
+static char phase4_last_detail[512];
+static char phase4_last_hint[512];
+static int phase4_warning_count;
+static char phase4_last_warning_msg[512];
+static char phase4_last_warning_detail[512];
+static char phase4_last_warning_hint[512];
 static bool capture_authority_clear;
 static int authority_clear_logs;
 static bool authority_clear_under_lock;
@@ -177,7 +184,7 @@ bool
 errstart(int e, const char *d pg_attribute_unused())
 {
 	phase4_last_elevel = e;
-	return phase4_capture_fatal || capture_authority_clear || e >= ERROR;
+	return phase4_capture_fatal || capture_authority_clear || e >= WARNING;
 }
 
 /* Runtime boundary: distinguish the HW worker from the native startup owner. */
@@ -192,7 +199,7 @@ bool
 errstart_cold(int e, const char *d pg_attribute_unused())
 {
 	phase4_last_elevel = e;
-	return phase4_capture_fatal || capture_authority_clear || e >= ERROR;
+	return phase4_capture_fatal || capture_authority_clear || e >= WARNING;
 }
 void
 errfinish(const char *f pg_attribute_unused(), int l pg_attribute_unused(),
@@ -219,6 +226,12 @@ errmsg(const char *f, ...)
 		va_start(ap, f);
 		vsnprintf(phase4_last_error, sizeof(phase4_last_error), f, ap);
 		va_end(ap);
+	} else if (phase4_last_elevel == WARNING) {
+		va_list ap;
+		va_start(ap, f);
+		vsnprintf(phase4_last_warning_msg, sizeof(phase4_last_warning_msg), f, ap);
+		va_end(ap);
+		phase4_warning_count++;
 	}
 	return 0;
 }
@@ -238,11 +251,33 @@ errdetail(const char *f, ...)
 		authority_clear_logs++;
 		authority_clear_under_lock |= phase_lwlock_depth != 0;
 	}
+	if (phase4_last_elevel >= ERROR) {
+		va_list ap;
+		va_start(ap, f);
+		vsnprintf(phase4_last_detail, sizeof(phase4_last_detail), f, ap);
+		va_end(ap);
+	} else if (phase4_last_elevel == WARNING) {
+		va_list ap;
+		va_start(ap, f);
+		vsnprintf(phase4_last_warning_detail, sizeof(phase4_last_warning_detail), f, ap);
+		va_end(ap);
+	}
 	return 0;
 }
 int
-errhint(const char *f pg_attribute_unused(), ...)
+errhint(const char *f, ...)
 {
+	if (phase4_last_elevel >= ERROR) {
+		va_list ap;
+		va_start(ap, f);
+		vsnprintf(phase4_last_hint, sizeof(phase4_last_hint), f, ap);
+		va_end(ap);
+	} else if (phase4_last_elevel == WARNING) {
+		va_list ap;
+		va_start(ap, f);
+		vsnprintf(phase4_last_warning_hint, sizeof(phase4_last_warning_hint), f, ap);
+		va_end(ap);
+	}
 	return 0;
 }
 void
@@ -280,11 +315,9 @@ TimestampDifference(TimestampTz start_time, TimestampTz stop_time, long *secs, i
 }
 
 bool
-TimestampDifferenceExceeds(TimestampTz start_time pg_attribute_unused(),
-						   TimestampTz stop_time pg_attribute_unused(),
-						   int msec pg_attribute_unused())
+TimestampDifferenceExceeds(TimestampTz start_time, TimestampTz stop_time, int msec)
 {
-	return false;
+	return (stop_time - start_time) >= (int64)msec * INT64CONST(1000);
 }
 const char *
 timestamptz_to_str(TimestampTz dt pg_attribute_unused())
@@ -487,10 +520,19 @@ bool cluster_allow_single_node = true;
 /* spec-2.6 Q7 validator: cluster_startup_phase.c reads cluster_voting_disks */
 char *cluster_voting_disks = NULL;
 /* spec-2.6 Q7 validator: cluster_startup_phase.c reads cluster_conf_node_count */
+static int phase_test_configured_nodes = 4;
+static ClusterCfContractState phase_test_cf_contract = CLUSTER_CF_CONTRACT_CROSSNODE_VERIFIED;
+static int64 phase_test_verify_advance_us = 0;
+static int phase_test_missing_peers_rc = 0;
+static const char *phase_test_missing_peers_text = "[]";
+static int phase_test_missing_peers_declared = 4;
+static int phase_test_missing_peers_fresh = 4;
+static uint64 phase_test_diag_epoch = 0;
+static uint64 phase_test_diag_generation = 0;
 int
 cluster_conf_node_count(void)
 {
-	return 4;
+	return phase_test_configured_nodes;
 }
 
 #include "cluster/cluster_shmem.h"
@@ -755,6 +797,9 @@ bool
 cluster_formation_witness_last_diagnostic_v1(ClusterFormationWitnessDiagnosticV1 *out)
 {
 	memset(out, 0, sizeof(*out));
+	out->result = phase_test_formation_result;
+	out->formation_epoch = phase_test_diag_epoch;
+	out->formation_generation = phase_test_diag_generation;
 	out->predicate = "fixture";
 	return true;
 }
@@ -1094,7 +1139,30 @@ cluster_reconfig_get_last_event(ReconfigEvent *out)
  * sequence assertions above are exact strings. */
 void
 cluster_cf_phase2_verify_or_fail(const char *datadir pg_attribute_unused())
-{}
+{
+	if (phase_test_verify_advance_us > 0)
+		phase4_test_now += phase_test_verify_advance_us;
+}
+
+ClusterCfContractState
+cluster_cf_contract_load(const char *pgdata pg_attribute_unused())
+{
+	return phase_test_cf_contract;
+}
+
+int
+cluster_reconfig_format_cold_formation_missing_peers(char *buf, size_t buflen, int *declared_out,
+													 int *fresh_out)
+{
+	if (buf != NULL && buflen > 0)
+		snprintf(buf, buflen, "%s",
+				 phase_test_missing_peers_text != NULL ? phase_test_missing_peers_text : "unknown");
+	if (declared_out != NULL)
+		*declared_out = phase_test_missing_peers_declared;
+	if (fresh_out != NULL)
+		*fresh_out = phase_test_missing_peers_fresh;
+	return phase_test_missing_peers_rc;
+}
 
 bool
 cluster_cf_phase2_peer_verified(void)
@@ -1188,6 +1256,23 @@ reset_phase_service_fixture(bool formed_registry)
 	CritSectionCount = 0;
 	phase4_event_count = 0;
 	phase4_events[0] = '\0';
+	phase4_last_sqlstate = 0;
+	phase4_last_error[0] = '\0';
+	phase4_last_detail[0] = '\0';
+	phase4_last_hint[0] = '\0';
+	phase4_warning_count = 0;
+	phase4_last_warning_msg[0] = '\0';
+	phase4_last_warning_detail[0] = '\0';
+	phase4_last_warning_hint[0] = '\0';
+	phase_test_configured_nodes = 4;
+	phase_test_cf_contract = CLUSTER_CF_CONTRACT_CROSSNODE_VERIFIED;
+	phase_test_verify_advance_us = 0;
+	phase_test_missing_peers_rc = 0;
+	phase_test_missing_peers_text = "[]";
+	phase_test_missing_peers_declared = 4;
+	phase_test_missing_peers_fresh = 4;
+	phase_test_diag_epoch = 0;
+	phase_test_diag_generation = 0;
 	phase4_test_now = 0;
 	phase4_test_in_quorum = true;
 	test_mount_result = CLUSTER_CONFIG_MOUNT_UNPROVEN;
@@ -3173,10 +3258,237 @@ UT_TEST(test_nonshared_phase4_keeps_original_activation_entry)
  * Test runner
  * ============================================================ */
 
+UT_TEST(test_phase3_unverified_contract_fatals_58r18_before_cssd)
+{
+	bool caught_fatal = false;
+	int saved_timeout = cluster_phase3_timeout;
+
+	reset_phase_service_fixture(true);
+	cluster_shared_config = true;
+	cluster_controlfile_shared_authority = true;
+	phase_test_configured_nodes = 4;
+	phase_test_cf_contract = CLUSTER_CF_CONTRACT_UNVERIFIED;
+	/* Also advance clock past phase3_timeout inside verify_or_fail to prove
+	 * direct ereport(FATAL, 58R18) is never overwritten by 53R08 timeout. */
+	cluster_phase3_timeout = 1;
+	phase_test_verify_advance_us = INT64CONST(2000000);
+	phase4_capture_fatal = true;
+	if (setjmp(phase4_fatal_jump) == 0)
+		cluster_run_startup_sequence();
+	else
+		caught_fatal = true;
+	phase4_capture_fatal = false;
+	cluster_phase3_timeout = saved_timeout;
+
+	UT_ASSERT(caught_fatal);
+	UT_ASSERT_EQ(phase4_last_elevel, FATAL);
+	UT_ASSERT_EQ(phase4_last_sqlstate, ERRCODE_CLUSTER_STORAGE_CONTRACT_UNVERIFIED);
+	UT_ASSERT(strstr(phase4_last_error, "cross-node rename contract is not verified") != NULL);
+	UT_ASSERT(strstr(phase4_last_detail,
+					 "PGRAC_FAMILY=CF_PHASE2 PGRAC_REASON=STORAGE_CONTRACT_UNVERIFIED")
+			  != NULL);
+	UT_ASSERT(strstr(phase4_last_hint, "atomic cross-node rename visibility") != NULL);
+	/* Zero CSSD, QVOTEC, or LMS events before fail-closed abort. */
+	UT_ASSERT_STR_EQ(phase4_events, "");
+	reset_phase_service_fixture(true);
+}
+
+UT_TEST(test_phase3_survivor_restart_verified_contract_proceeds)
+{
+	bool caught_fatal = false;
+
+	reset_phase_service_fixture(true);
+	cluster_shared_config = true;
+	cluster_controlfile_shared_authority = true;
+	phase_test_configured_nodes = 4;
+	/* Persisted contract is already CROSSNODE_VERIFIED from an earlier run,
+	 * even though peers are absent this run (cf_peer_verified == false). */
+	phase_test_cf_contract = CLUSTER_CF_CONTRACT_CROSSNODE_VERIFIED;
+	phase_test_cf_peer_verified = false;
+	phase4_capture_fatal = true;
+	if (setjmp(phase4_fatal_jump) == 0)
+		cluster_run_startup_sequence();
+	else
+		caught_fatal = true;
+	phase4_capture_fatal = false;
+
+	UT_ASSERT(!caught_fatal);
+	UT_ASSERT_STR_EQ(phase4_events, "CcQqVFXLrG");
+	UT_ASSERT_EQ((int)cluster_authority_readiness_get(), (int)CLUSTER_AUTHORITY_RECOVERY_READY);
+	reset_phase_service_fixture(true);
+}
+
+UT_TEST(test_phase3_single_node_unverified_contract_proceeds)
+{
+	bool caught_fatal = false;
+
+	reset_phase_service_fixture(true);
+	cluster_shared_config = true;
+	cluster_controlfile_shared_authority = true;
+	phase_test_configured_nodes = 1;
+	phase_test_cf_contract = CLUSTER_CF_CONTRACT_UNVERIFIED;
+	phase4_capture_fatal = true;
+	if (setjmp(phase4_fatal_jump) == 0)
+		cluster_run_startup_sequence();
+	else
+		caught_fatal = true;
+	phase4_capture_fatal = false;
+
+	UT_ASSERT(!caught_fatal);
+	UT_ASSERT_STR_EQ(phase4_events, "CcQqFXVLrG");
+	UT_ASSERT_EQ((int)cluster_authority_readiness_get(), (int)CLUSTER_AUTHORITY_RECOVERY_READY);
+	reset_phase_service_fixture(true);
+}
+
+static void
+phase_test_advance_2s_hook(void)
+{
+	phase4_test_now += INT64CONST(2000000);
+}
+
+UT_TEST(test_phase3_cold_formation_pending_warns_and_timeout_53r08_reports_missing_peers)
+{
+	bool caught_fatal = false;
+	int saved_timeout = cluster_phase3_timeout;
+
+	reset_phase_service_fixture(true);
+	cluster_shared_config = true;
+	cluster_controlfile_shared_authority = true;
+	phase_test_configured_nodes = 4;
+	phase_test_cf_contract = CLUSTER_CF_CONTRACT_CROSSNODE_VERIFIED;
+	phase_test_formation_result = CLUSTER_FORMATION_WITNESS_OWNER_MISMATCH;
+	phase_test_diag_epoch = 0;
+	phase_test_diag_generation = 0;
+	phase_test_missing_peers_rc = 1;
+	phase_test_missing_peers_text = "[node0]";
+	phase_test_missing_peers_declared = 4;
+	phase_test_missing_peers_fresh = 3;
+	/* Advance virtual clock 2 s per poll sleep across a 12 s timeout so we
+	 * pass the 5 s threshold and emit >= 1 periodic WARNING before 53R08. */
+	cluster_phase3_timeout = 12;
+	phase_sleep_hook = phase_test_advance_2s_hook;
+	phase4_capture_fatal = true;
+	if (setjmp(phase4_fatal_jump) == 0)
+		cluster_run_startup_sequence();
+	else
+		caught_fatal = true;
+	phase4_capture_fatal = false;
+	cluster_phase3_timeout = saved_timeout;
+
+	UT_ASSERT(caught_fatal);
+	UT_ASSERT(phase4_warning_count >= 1);
+	UT_ASSERT(strstr(phase4_last_warning_detail,
+					 "PGRAC_FAMILY=COLD_FORMATION PGRAC_REASON=COLD_FORMATION_PENDING")
+			  != NULL);
+	UT_ASSERT(strstr(phase4_last_warning_detail, "missing_peers=[node0]") != NULL);
+	UT_ASSERT_EQ(phase4_last_elevel, FATAL);
+	UT_ASSERT_EQ(phase4_last_sqlstate, ERRCODE_CLUSTER_PHASE_TRANSITION_TIMEOUT);
+	UT_ASSERT(strstr(phase4_last_error, "phase3_recovery exceeded timeout") != NULL);
+	UT_ASSERT(strstr(phase4_last_detail,
+					 "PGRAC_FAMILY=COLD_FORMATION PGRAC_REASON=COLD_FORMATION_TIMEOUT")
+			  != NULL);
+	UT_ASSERT(strstr(phase4_last_detail, "missing_peers=[node0]") != NULL);
+	UT_ASSERT(strstr(phase4_last_hint, "missing") != NULL);
+	UT_ASSERT(strstr(phase4_last_hint, "cluster.phase3_timeout") != NULL);
+	reset_phase_service_fixture(true);
+}
+
+UT_TEST(test_phase3_cold_formation_missing_peers_unknown_fallback)
+{
+	bool caught_fatal = false;
+	int saved_timeout = cluster_phase3_timeout;
+
+	reset_phase_service_fixture(true);
+	cluster_shared_config = true;
+	cluster_controlfile_shared_authority = true;
+	phase_test_configured_nodes = 4;
+	phase_test_cf_contract = CLUSTER_CF_CONTRACT_CROSSNODE_VERIFIED;
+	phase_test_formation_result = CLUSTER_FORMATION_WITNESS_OWNER_MISMATCH;
+	phase_test_diag_epoch = 0;
+	phase_test_diag_generation = 0;
+	phase_test_missing_peers_rc = -1;
+	phase_test_missing_peers_text = "unknown";
+	phase_test_missing_peers_declared = 0;
+	phase_test_missing_peers_fresh = 0;
+	cluster_phase3_timeout = 12;
+	phase_sleep_hook = phase_test_advance_2s_hook;
+	phase4_capture_fatal = true;
+	if (setjmp(phase4_fatal_jump) == 0)
+		cluster_run_startup_sequence();
+	else
+		caught_fatal = true;
+	phase4_capture_fatal = false;
+	cluster_phase3_timeout = saved_timeout;
+
+	UT_ASSERT(caught_fatal);
+	UT_ASSERT(phase4_warning_count >= 1);
+	UT_ASSERT(strstr(phase4_last_warning_detail, "missing_peers=unknown") != NULL);
+	UT_ASSERT_EQ(phase4_last_elevel, FATAL);
+	UT_ASSERT_EQ(phase4_last_sqlstate, ERRCODE_CLUSTER_PHASE_TRANSITION_TIMEOUT);
+	UT_ASSERT(strstr(phase4_last_detail, "missing_peers=unknown") != NULL);
+	reset_phase_service_fixture(true);
+}
+
+UT_TEST(test_phase3_timeout_non_cold_formation_preserves_original_53r08)
+{
+	int saved_timeout = cluster_phase3_timeout;
+	struct {
+		uint64 epoch;
+		uint64 generation;
+		int missing_rc;
+		const char *missing_text;
+		int declared;
+		int fresh;
+	} cases[3] = {
+		{ 0, 0, 0, "[]", 4, 4 },	  /* all declared peers present */
+		{ 1, 0, 1, "[node0]", 4, 3 }, /* post-initial epoch */
+		{ 0, 1, 1, "[node0]", 4, 3 }, /* non-zero formation generation */
+	};
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		bool caught_fatal = false;
+
+		reset_phase_service_fixture(true);
+		cluster_shared_config = true;
+		cluster_controlfile_shared_authority = true;
+		phase_test_configured_nodes = 4;
+		phase_test_cf_contract = CLUSTER_CF_CONTRACT_CROSSNODE_VERIFIED;
+		phase_test_formation_result = CLUSTER_FORMATION_WITNESS_OWNER_MISMATCH;
+		phase_test_diag_epoch = cases[i].epoch;
+		phase_test_diag_generation = cases[i].generation;
+		phase_test_missing_peers_rc = cases[i].missing_rc;
+		phase_test_missing_peers_text = cases[i].missing_text;
+		phase_test_missing_peers_declared = cases[i].declared;
+		phase_test_missing_peers_fresh = cases[i].fresh;
+		cluster_phase3_timeout = 12;
+		phase_sleep_hook = phase_test_advance_2s_hook;
+		phase4_capture_fatal = true;
+		if (setjmp(phase4_fatal_jump) == 0)
+			cluster_run_startup_sequence();
+		else
+			caught_fatal = true;
+		phase4_capture_fatal = false;
+		cluster_phase3_timeout = saved_timeout;
+
+		UT_ASSERT(caught_fatal);
+		UT_ASSERT_EQ(phase4_warning_count, 0);
+		UT_ASSERT_EQ(phase4_last_elevel, FATAL);
+		UT_ASSERT_EQ(phase4_last_sqlstate, ERRCODE_CLUSTER_PHASE_TRANSITION_TIMEOUT);
+		UT_ASSERT(strstr(phase4_last_detail, "COLD_FORMATION") == NULL);
+		UT_ASSERT(phase4_last_detail[0] == '\0');
+		UT_ASSERT(
+			strstr(phase4_last_hint, "Increase cluster.phase3_timeout GUC or fix handler hang")
+			!= NULL);
+		UT_ASSERT(strstr(phase4_last_hint, "Start missing cluster member") == NULL);
+	}
+	reset_phase_service_fixture(true);
+}
+
 int
 main(void)
 {
-	UT_PLAN(65);
+	UT_PLAN(71);
 	UT_RUN(test_join_readonly_wait_does_not_publish_or_repeat_startup);
 	UT_RUN(test_phase_callbacks_and_public_terminal_entries_publish_once);
 	UT_RUN(test_phase_exit_error_does_not_leave_partial_publication);
@@ -3242,6 +3554,12 @@ main(void)
 	UT_RUN(test_rf_a1_cluster_disabled_keeps_phase3_and_phase4_empty);
 	UT_RUN(test_rf_a1_phase4_refuses_lost_prestartup_service_without_respawn);
 	UT_RUN(test_join_readonly_rebuild_binds_generation_once_per_iteration);
+	UT_RUN(test_phase3_unverified_contract_fatals_58r18_before_cssd);
+	UT_RUN(test_phase3_survivor_restart_verified_contract_proceeds);
+	UT_RUN(test_phase3_single_node_unverified_contract_proceeds);
+	UT_RUN(test_phase3_cold_formation_pending_warns_and_timeout_53r08_reports_missing_peers);
+	UT_RUN(test_phase3_cold_formation_missing_peers_unknown_fallback);
+	UT_RUN(test_phase3_timeout_non_cold_formation_preserves_original_53r08);
 	UT_DONE();
 	return ut_failed_count == 0 ? 0 : 1;
 }

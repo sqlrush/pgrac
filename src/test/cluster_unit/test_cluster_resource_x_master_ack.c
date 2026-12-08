@@ -1,25 +1,6 @@
-/*-------------------------------------------------------------------------
- *
- * test_cluster_resource_x_master_ack.c
- *	  Test master processing of holder acknowledgements.
- *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_resource_x_master_ack.c
- *
- * NOTES
- *	  Actual master admission/publication, original ACK entry and real
- *	  codec. Holder native production and peer authentication remain
- *	  explicit input seams; this component does not qualify a holder
- *	  revoke or requester C.
- *
- *-------------------------------------------------------------------------
- */
+/* Actual master admission/publication, original ACK entry and real codec.
+ * Holder native production and peer authentication remain explicit input
+ * seams; this component does not qualify a holder revoke or requester C. */
 #include "test_cluster_resource_x_master_ack_fixture.inc"
 
 static bool

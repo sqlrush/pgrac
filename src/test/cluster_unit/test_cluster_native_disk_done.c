@@ -1,24 +1,9 @@
 /*-------------------------------------------------------------------------
- *
  * test_cluster_native_disk_done.c
- *	  Test disk read completion evidence in asynchronous replies.
+ *    Retain completed DISK/S evidence in the original asynchronous DONE.
  *
- * Portions Copyright (c) 1996-2024, PostgreSQL Global Development Group
- * Portions Copyright (c) 1994, Regents of the University of California
- * Portions Copyright (c) 2026, pgrac contributors
- *
- * Author: SqlRush <sqlrush@gmail.com>
- *
- * IDENTIFICATION
- *	  src/test/cluster_unit/test_cluster_native_disk_done.c
- *
- * NOTES
- *	  Retain completed DISK/S evidence in the original asynchronous DONE.
- *
- *	  Real PCM/codec/native/IO bodies run. Only the explicit absent
- *	  producer seam is bridged to the original completion replay for the
- *	  RED build.
- *
+ * Real PCM/codec/native/IO bodies run. Only the explicit absent producer
+ * seam is bridged to the original completion replay for the RED build.
  *-------------------------------------------------------------------------
  */
 #include "test_cluster_native_disk_complete_fixture.inc"

@@ -71,7 +71,7 @@ my $has_visibility_inject =
 # and +1 for the unconditional "pgrac cluster cr admit stats" region (spec-5.52 D9;
 # and +1 for the unconditional "pgrac cluster cr relgen" region (spec-5.56 D4;
 # full enumerated region list + count lives in t/020).
-  my $expected_region_count = $has_visibility_inject ? '89' : '88'; # full cumulative registry authority lives in t/020
+  my $expected_region_count = $has_visibility_inject ? '91' : '90'; # full cumulative registry authority lives in t/020
 
 
 # ----------
@@ -141,7 +141,7 @@ SKIP: {
 	});
 
 	# L7: PIVOT A -- after first INSERT pd_lower = 36 (32 + 4-byte ItemId);
-	# pd_special = 7800 (BLCKSZ - 392 ITL special); pd_upper = 7776 (one tuple).
+	# pd_special = 7792 (BLCKSZ - 400 ITL special); pd_upper = 7768 (one tuple).
 	# This is fundamentally different from the pre-PIVOT layout where
 	# pd_lower would be 420.
 
@@ -149,16 +149,16 @@ SKIP: {
 			'postgres', q{
 		SELECT lower::text || ',' || special::text || ',' || version::text
 		  FROM page_header(get_raw_page('t1', 0))}),
-	   '36,7800,5',
-	   'L7 PIVOT A heap page: lower=36, special=7800, version=5 (ITL in special area, not after header)');
+	   '36,7792,5',
+	   'L7 PIVOT A heap page: lower=36, special=7792, version=5 (ITL in special area, not after header)');
 
-	# L8: ITL slot array at special area (offset 7808-8191) is 384 zero bytes.
+	# L8: ITL slot array at special area (offset 7792-8175) is 384 zero bytes.
 	is($node->safe_psql(
 			'postgres', q{
-		SELECT encode(substring(get_raw_page('t1', 0), 7809, 384), 'hex') =
+		SELECT encode(substring(get_raw_page('t1', 0), 7793, 384), 'hex') =
 		       repeat('00', 384)}),
 	   't',
-	   'L8 PIVOT A ITL slot array (offset 7808-8191 in special area) is 384 zero bytes');
+	   'L8 PIVOT A ITL slot array (offset 7792-8175 in special area) is 384 zero bytes');
 
 	# L9: pd_flags = 0x0008 (PD_HAS_ITL bit set).
 	is($node->safe_psql(
@@ -204,8 +204,8 @@ SKIP: {
 is($node->safe_psql(
 		'postgres',
 		'SELECT count(*) FROM pg_stat_cluster_injections'),
-   '187',
-   'L12a pg_stat_cluster_injections is 187 (full breakdown in t/015)');
+   '195',
+   'L12a pg_stat_cluster_injections is 195 (full breakdown in t/015)');
 
 is($node->safe_psql(
 		'postgres',
@@ -361,14 +361,14 @@ SKIP: {
 	   '36',
 	   'L19 PIVOT A heap page after first INSERT: pd_lower = 36 (NOT 420)');
 
-	# L20: heap page PageGetSpecialSize = 392 (= CLUSTER_ITL_SPECIAL_SIZE, spec-3.10 §v0.5).
+	# L20: heap page PageGetSpecialSize = 400 (= CLUSTER_ITL_SPECIAL_SIZE).
 	is($node->safe_psql(
 			'postgres', q{
 		SELECT (pagesize - special)
 		  FROM page_header(get_raw_page('pivot_a_heap', 0))
 	}),
-	   '392',
-	   'L20 PIVOT A heap page PageGetSpecialSize = 392 (CLUSTER_ITL_SPECIAL_SIZE, spec-3.10 v0.5 recycle watermark)');
+	   '400',
+	   'L20 PIVOT A heap page PageGetSpecialSize = 400 (CLUSTER_ITL_SPECIAL_SIZE)');
 
 	# L21: heap page PageGetMaxOffsetNumber = 1 (one INSERT'd tuple).
 	is($node->safe_psql(
@@ -397,13 +397,13 @@ SKIP: {
 	   't',
 	   'L23 PIVOT A btree index page PD_HAS_ITL bit NOT set (index special = btree opaque, not ITL)');
 
-	# L24: heap page ITL bytes (special area, offset 7808+) all zero;
+	# L24: heap page ITL bytes (special area, offset 7792-8175) all zero;
 	# btree index page special area is btree opaque (NOT all zero).
 	# This checks the two pages have semantically different special areas.
 	is($node->safe_psql(
 			'postgres', q{
 		SELECT
-		  (encode(substring(get_raw_page('pivot_a_heap', 0), 7809, 384), 'hex')
+		  (encode(substring(get_raw_page('pivot_a_heap', 0), 7793, 384), 'hex')
 		     = repeat('00', 384))
 		  AND
 		  (encode(substring(get_raw_page('pivot_a_idx', 0),

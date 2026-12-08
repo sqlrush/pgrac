@@ -10,14 +10,8 @@
  * src/include/catalog/dependency.h
  *
  *-------------------------------------------------------------------------
- */
-
-/*
- * PGRAC MODIFICATIONS
- * Modified by: SqlRush <sqlrush@gmail.com>
- *
- * Expose storage preflight flags and top-level context for dependency
- * deletion and DROP OWNED.
+ 
+ * PGRAC: cluster modifications
  */
 #ifndef DEPENDENCY_H
 #define DEPENDENCY_H

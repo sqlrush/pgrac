@@ -291,12 +291,110 @@ UT_TEST(test_z_pending_observation_binds_original_context_and_local_prefix)
 	UT_ASSERT_EQ(trace.io_error, 0);
 }
 
+UT_TEST(test_z_drop_work_failclosed_counts_only_stalls_and_post_scan_failures)
+{
+	uint64 base_failures;
+	uint64 serial;
+	unsigned base_logs;
+
+	/* Healthy paginated LOCAL scan progress must not increment failclosed_count
+	 * or log STRUCTURE_DEFERRED while advancing across batches to completion. */
+	if (!z_setup(false))
+		return;
+	base_failures = cluster_ko_failclosed_count();
+	base_logs = fixture_log_events;
+	UT_ASSERT_EQ(ko_drop_report_serial[work_slot], 0);
+	for (unsigned tick = 0; tick < 15; tick++) {
+		UT_ASSERT(cluster_ko_shared_native_poll_v2());
+		UT_ASSERT(ko_drop_work[work_slot] != NULL);
+		UT_ASSERT_EQ(ko_drop_work[work_slot]->local_scan_cursor, (tick + 1) * 128);
+		UT_ASSERT(!ko_drop_work[work_slot]->local_scan_complete);
+		UT_ASSERT_EQ(cluster_ko_failclosed_count(), base_failures);
+		UT_ASSERT_EQ(fixture_log_events, base_logs);
+		UT_ASSERT_EQ(ko_drop_report_serial[work_slot], 0);
+	}
+	UT_ASSERT(cluster_ko_shared_native_poll_v2());
+	UT_ASSERT(ko_drop_work[work_slot] == NULL);
+	UT_ASSERT_EQ(main_syncs, 1);
+	UT_ASSERT_EQ(dir_syncs, 1);
+	UT_ASSERT_EQ(cluster_ko_failclosed_count(), base_failures);
+	UT_ASSERT_EQ(fixture_log_events, base_logs);
+
+	/* Genuine stalls (PENDING or cut drift without scan progress) must still
+	 * bump failclosed_count on every stalled tick, emit STRUCTURE_DEFERRED once
+	 * per serial, and stop counting once healthy paginated progress resumes. */
+	if (!z_setup(false))
+		return;
+	base_failures = cluster_ko_failclosed_count();
+	base_logs = fixture_log_events;
+	serial = storage.contexts[work_slot].serial;
+	UT_ASSERT(serial != 0);
+	UT_ASSERT(cluster_ko_shared_native_poll_v2());
+	UT_ASSERT_EQ(ko_drop_work[work_slot]->local_scan_cursor, 128);
+	UT_ASSERT_EQ(cluster_ko_failclosed_count(), base_failures);
+	UT_ASSERT_EQ(fixture_log_events, base_logs);
+	UT_ASSERT_EQ(ko_drop_report_serial[work_slot], 0);
+
+	reported_message[0] = '\0';
+	z_first_pending = true;
+	UT_ASSERT(!cluster_ko_shared_native_poll_v2());
+	UT_ASSERT_EQ(cluster_ko_failclosed_count(), base_failures + 1);
+	UT_ASSERT_EQ(fixture_log_events, base_logs + 1);
+	UT_ASSERT_EQ(ko_drop_report_serial[work_slot], serial);
+	UT_ASSERT(strstr(reported_message, "action=STRUCTURE_DEFERRED") != NULL);
+	UT_ASSERT(strstr(reported_message, "stage=DROP_WORK") != NULL);
+
+	UT_ASSERT(!cluster_ko_shared_native_poll_v2());
+	UT_ASSERT_EQ(cluster_ko_failclosed_count(), base_failures + 2);
+	UT_ASSERT_EQ(fixture_log_events, base_logs + 1);
+
+	z_first_pending = false;
+	local_relation_scan_drift = 2;
+	UT_ASSERT(!cluster_ko_shared_native_poll_v2());
+	UT_ASSERT_EQ(ko_drop_work[work_slot]->local_scan_cursor, 0);
+	UT_ASSERT_EQ(cluster_ko_failclosed_count(), base_failures + 3);
+	UT_ASSERT_EQ(fixture_log_events, base_logs + 1);
+
+	local_relation_scan_drift = 0;
+	for (unsigned tick = 0; tick < 16; tick++) {
+		UT_ASSERT(cluster_ko_shared_native_poll_v2());
+		UT_ASSERT_EQ(cluster_ko_failclosed_count(), base_failures + 3);
+		UT_ASSERT_EQ(fixture_log_events, base_logs + 1);
+	}
+	UT_ASSERT(ko_drop_work[work_slot] == NULL);
+	UT_ASSERT_EQ(main_syncs, 1);
+	UT_ASSERT_EQ(dir_syncs, 1);
+
+	/* If the final LOCAL scan batch completes on a tick whose physical drop
+	 * fails, failclosed_count and STRUCTURE_DEFERRED must still be reported. */
+	if (!z_setup(false))
+		return;
+	base_failures = cluster_ko_failclosed_count();
+	base_logs = fixture_log_events;
+	serial = storage.contexts[work_slot].serial;
+	z_fail_first = true;
+	for (unsigned tick = 0; tick < 15; tick++) {
+		UT_ASSERT(cluster_ko_shared_native_poll_v2());
+		UT_ASSERT_EQ(cluster_ko_failclosed_count(), base_failures);
+		UT_ASSERT_EQ(fixture_log_events, base_logs);
+	}
+	reported_message[0] = '\0';
+	UT_ASSERT(cluster_ko_shared_native_poll_v2());
+	UT_ASSERT(storage.contexts[work_slot].structure_drop_failed);
+	UT_ASSERT_EQ(cluster_ko_failclosed_count(), base_failures + 1);
+	UT_ASSERT_EQ(fixture_log_events, base_logs + 1);
+	UT_ASSERT_EQ(ko_drop_report_serial[work_slot], serial);
+	UT_ASSERT(strstr(reported_message, "action=STRUCTURE_DEFERRED") != NULL);
+	UT_ASSERT(strstr(reported_message, "stage=DROP_WORK") != NULL);
+}
+
 #ifndef Z_DROP_NO_MAIN
 int
 main(void)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	UT_PLAN(45);
+	UT_PLAN(46);
+	UT_RUN(test_z_drop_work_failclosed_counts_only_stalls_and_post_scan_failures);
 	UT_RUN(test_z_pending_object_cannot_starve_other_object_or_claim_idle);
 	UT_RUN(test_z_real_io_failure_retains_exact_context_and_error);
 	UT_RUN(test_z_changed_context_never_relabels_old_prefix_or_retires_new_identity);

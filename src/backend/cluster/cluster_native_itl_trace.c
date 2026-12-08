@@ -146,7 +146,7 @@ cluster_native_itl_trace_capture_page(const BufferTag *tag, Page page,
 	if (tag == NULL || page == NULL || header->pd_lower < SizeOfPageHeaderData
 		|| header->pd_lower > header->pd_upper || header->pd_upper > header->pd_special
 		|| header->pd_special > BLCKSZ || !PageHasItl(page)
-		|| PageGetSpecialSize(page) < CLUSTER_ITL_SPECIAL_SIZE)
+		|| PageGetSpecialSize(page) < CLUSTER_ITL_SPECIAL_SIZE_V1)
 		return false;
 	out->tag = *tag;
 	out->page_lsn = PageGetLSN(page);

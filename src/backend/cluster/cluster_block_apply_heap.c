@@ -71,7 +71,7 @@ fix_infomask_from_infobits(uint8 infobits, uint16 *infomask, uint16 *infomask2)
 {
 	*infomask &= ~(HEAP_XMAX_IS_MULTI | HEAP_XMAX_LOCK_ONLY | HEAP_XMAX_KEYSHR_LOCK
 				   | HEAP_XMAX_EXCL_LOCK);
-	*infomask2 &= ~HEAP_KEYS_UPDATED;
+	*infomask2 &= ~(HEAP_KEYS_UPDATED | HEAP_CLUSTER_XMAX_CLEANED);
 
 	if (infobits & XLHL_XMAX_IS_MULTI)
 		*infomask |= HEAP_XMAX_IS_MULTI;
@@ -137,7 +137,7 @@ heap_delta_array_valid(Page page, const char *data, Size length, uint16 expected
 	uint8 seen = 0;
 
 	if (length < prefix || !PageHasItl(page)
-		|| ((PageHeader)page)->pd_special > BLCKSZ - CLUSTER_ITL_SPECIAL_SIZE)
+		|| ((PageHeader)page)->pd_special > BLCKSZ - CLUSTER_ITL_SPECIAL_SIZE_V1)
 		return false;
 	memcpy(&header, data, prefix);
 	if (header.reserved != 0 || (require_nonempty && header.ndeltas == 0)
@@ -561,7 +561,7 @@ apply_heap_insert(XLogReaderState *record, uint8 block_id, char *page, bool mult
 			hoff = header.t_hoff;
 		}
 		tuple_length = SizeofHeapTupleHeader + payload;
-		if (payload > length - cursor || tuple_length > MaxHeapTupleSize
+		if (payload > length - cursor || tuple_length > MaxHeapTupleSizeV1
 			|| hoff < SizeofHeapTupleHeader || hoff > tuple_length || off < FirstOffsetNumber
 			|| off > MaxHeapTuplesPerPage || off > PageGetMaxOffsetNumber(scratch.data) + 1
 			|| (off <= PageGetMaxOffsetNumber(scratch.data)
@@ -571,7 +571,7 @@ apply_heap_insert(XLogReaderState *record, uint8 block_id, char *page, bool mult
 		memcpy((char *)tuple + SizeofHeapTupleHeader, data + cursor, payload);
 		cursor += payload;
 		tuple->t_infomask = infomask;
-		tuple->t_infomask2 = infomask2;
+		tuple->t_infomask2 = infomask2 & ~HEAP2_CLUSTER_CLEANED_MASK;
 		tuple->t_hoff = hoff;
 		ClusterHeapTupleHeaderInitItlSlot(tuple);
 		if (flags & XLH_INSERT_ITL_DELTA)
@@ -637,9 +637,10 @@ apply_heap_delete(XLogReaderState *record, uint8 block_id, char *page)
 	tuple->t_infomask2 &= ~HEAP_KEYS_UPDATED;
 	HeapTupleHeaderClearHotUpdated(tuple);
 	fix_infomask_from_infobits(rec.infobits_set, &tuple->t_infomask, &tuple->t_infomask2);
-	if (rec.flags & XLH_DELETE_IS_SUPER)
+	if (rec.flags & XLH_DELETE_IS_SUPER) {
+		tuple->t_infomask2 &= ~HEAP_CLUSTER_XMIN_CLEANED;
 		HeapTupleHeaderSetXmin(tuple, InvalidTransactionId);
-	else
+	} else
 		HeapTupleHeaderSetXmax(tuple, rec.xmax);
 	HeapTupleHeaderSetCmax(tuple, FirstCommandId, false);
 	PageSetPrunable(scratch.data, XLogRecGetXid(record));
@@ -795,7 +796,7 @@ apply_heap_update(XLogReaderState *record, uint8 block_id, char *page, bool hot_
 		cursor += SizeOfHeapHeader;
 		payload = length - cursor;
 		tuple_length = SizeofHeapTupleHeader + payload + prefix + suffix;
-		if (tuple_length > MaxHeapTupleSize || header.t_hoff < SizeofHeapTupleHeader
+		if (tuple_length > MaxHeapTupleSizeV1 || header.t_hoff < SizeofHeapTupleHeader
 			|| header.t_hoff > tuple_length
 			|| rec.new_offnum > PageGetMaxOffsetNumber(scratch.data) + 1
 			|| (rec.new_offnum <= PageGetMaxOffsetNumber(scratch.data)
@@ -823,7 +824,7 @@ apply_heap_update(XLogReaderState *record, uint8 block_id, char *page, bool hot_
 		if (suffix != 0)
 			memcpy(destination, (char *)old_tuple + old_length - suffix, suffix);
 		tuple->t_infomask = header.t_infomask;
-		tuple->t_infomask2 = header.t_infomask2;
+		tuple->t_infomask2 = header.t_infomask2 & ~HEAP2_CLUSTER_CLEANED_MASK;
 		tuple->t_hoff = header.t_hoff;
 		ClusterHeapTupleHeaderInitItlSlot(tuple);
 		if (new_delta != NULL)
