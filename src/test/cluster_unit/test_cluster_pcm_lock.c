@@ -7673,11 +7673,7 @@ UT_TEST(test_resource_x_direct_init_observer_is_join_only_and_keeps_round_deadli
 	UT_ASSERT_EQ(dispatch.common.assertion_sequence, UINT64_C(0));
 }
 
-static void
-check_resource_x_terminal_local_owner_recycle_and_revoke(int32 next_requester,
-														 uint64 next_generation,
-														 uint64 next_attempt,
-														 bool stale_authority_probe)
+UT_TEST(test_resource_x_terminal_local_owner_serializes_recycle_and_revoke)
 {
 	BufferTag tag = make_tag(155);
 	ResourceXAssertion assertion;
@@ -7706,7 +7702,6 @@ check_resource_x_terminal_local_owner_recycle_and_revoke(int32 next_requester,
 	ResourceXLocalOwnerHandle revoke;
 	ResourceXIntentSlot old_image_intent;
 	ResourceXIntentSlot old_status_intent;
-	ClusterPcmOwnSnapshot dropped;
 	ClusterPcmOwnSnapshot revoking;
 	uint8 old_image_payload[RESOURCE_X_IMAGE_V2_BYTES];
 	uint8 old_status_payload[RESOURCE_X_PROOF_V1_BYTES];
@@ -8028,10 +8023,8 @@ check_resource_x_terminal_local_owner_recycle_and_revoke(int32 next_requester,
 					 old_block.common.master_session_incarnation, old_source_generation),
 				 RESOURCE_X_APPLY_APPLIED);
 
-	/* DRAIN alone cannot establish a new authority episode.  Keep the exact
-	 * old terminal cover, but ask it to replace the pair for another requester. */
-	if (stale_authority_probe)
-		UT_ASSERT(resource_x_assertion_init(&tag, 3, &successor_block.common.logical_assertion));
+	/* Reclaim the terminal cover for the FSM tag and confirm the prepared
+	 * RETAIN source path explicitly refuses FSM forks. */
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_claim_exact(
 					 &successor_block, 0, 77, 91, 19, 9, UINT64_C(3500), &lineage, &revoke),
 				 RESOURCE_X_APPLY_APPLIED);
@@ -8078,275 +8071,16 @@ check_resource_x_terminal_local_owner_recycle_and_revoke(int32 next_requester,
 	revoking.flags = PCM_OWN_FLAG_REVOKING;
 	revoking.pcm_state = (uint8)PCM_STATE_X;
 	/* The generic path cannot infer a new descriptor episode from an equal
-	 * generation and must remain stale.  The DROP-only path still rejects an
-	 * equal or skipped BufferDesc token. */
+	 * generation and must remain stale; the prepared RETAIN path explicitly
+	 * refuses FSM forks. */
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_source_exact(&successor_block, 0, &status,
 																	 &image, NULL),
 				 RESOURCE_X_APPLY_STALE);
-	stale = revoke;
-	revoking.reservation_token = revoke.reservation_token;
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact(
-					 &successor_block, 0, &status, &image, &revoking, &stale, NULL),
-				 RESOURCE_X_APPLY_STALE);
-	revoking.reservation_token = revoke.reservation_token + UINT64_C(1);
-	stale = revoke;
-	stale.owner_procno++;
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact(
-					 &successor_block, 0, &status, &image, &revoking, &stale, NULL),
-				 RESOURCE_X_APPLY_STALE);
-	if (stale_authority_probe) {
-		UT_ASSERT_EQ(lineage.final_authority_generation, UINT64_C(10));
-		UT_ASSERT_EQ(old_image.common.authority_generation, UINT64_C(11));
-		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact(
-						 &successor_block, 0, &status, &image, &revoking, &revoke, NULL),
-					 RESOURCE_X_APPLY_STALE);
-		return;
-	}
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact(
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_prepared_x_source_exact(
 					 &successor_block, 0, &status, &image, &revoking, &revoke, NULL),
-				 RESOURCE_X_APPLY_APPLIED);
-
-	/* FSM DROP has no retained N+PI descriptor on which SourceSettlement
-	 * could later serialize terminal-cover cleanup.  The exact type-17 owner
-	 * must therefore consume its own cover only after the physical X->N
-	 * generation transition.  A mismatched post-drop snapshot changes neither
-	 * the cover nor the owner; the exact transition closes both atomically. */
-	/* The entry-local claim freezes the pre-begin token T.  BufferDesc
-	 * reservation_begin then publishes the exact REVOKING token T+1. */
-	dropped = revoking;
-	dropped.generation = 93;
-	dropped.flags = 0;
-	dropped.pcm_state = (uint8)PCM_STATE_N;
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_finish_drop_exact(
-					 &successor_block, 0, 77, &revoking, &dropped, &revoke),
-				 RESOURCE_X_APPLY_STALE);
-	UT_ASSERT(
-		cluster_pcm_lock_resource_x_bootstrap_round_cover_matches_exact(&expected_ref, 31, 77, 91));
-	UT_ASSERT(cluster_pcm_lock_resource_x_terminal_x_revoke_revalidate_held_exact(
-		&successor_block, 0, 77, 91, &revoke, &lineage));
-	dropped.generation = 92;
-
-	/* Equal, skipped, or overflowing reservation lineage cannot consume the
-	 * exact owner or terminal cover. */
-	revoking.reservation_token = revoke.reservation_token;
-	dropped.reservation_token = revoking.reservation_token;
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_finish_drop_exact(
-					 &successor_block, 0, 77, &revoking, &dropped, &revoke),
-				 RESOURCE_X_APPLY_STALE);
-	revoking.reservation_token = revoke.reservation_token + UINT64_C(2);
-	dropped.reservation_token = revoking.reservation_token;
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_finish_drop_exact(
-					 &successor_block, 0, 77, &revoking, &dropped, &revoke),
-				 RESOURCE_X_APPLY_STALE);
-	stale = revoke;
-	stale.reservation_token = UINT64_MAX;
-	revoking.reservation_token = UINT64_MAX;
-	dropped.reservation_token = UINT64_MAX;
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_finish_drop_exact(
-					 &successor_block, 0, 77, &revoking, &dropped, &stale),
 				 RESOURCE_X_APPLY_INVALID);
-
-	revoking.reservation_token = revoke.reservation_token + UINT64_C(1);
-	dropped.reservation_token = revoking.reservation_token;
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_finish_drop_exact(
-					 &successor_block, 0, 77, &revoking, &dropped, &revoke),
-				 RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT(!cluster_pcm_lock_resource_x_bootstrap_round_cover_matches_exact(&expected_ref, 31,
-																			   77, 91));
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_release_exact(&revoke),
-				 RESOURCE_X_APPLY_NOT_FOUND);
-	if (next_requester == 0 || ut_current_failed != 0)
-		return;
-
-	/* The original test has now consumed the exact old cover after DROP.
-	 * Publish and drain its actual pending pair before a distinct acquisition;
-	 * DRAIN alone is not evidence of a new descriptor/authority episode. */
-	old_block = successor_block;
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_holder_pair_publish_exact(
-					 &old_block.common.logical_assertion, UINT64_C(42), 0, 31),
 				 RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_holder_status_intent_snapshot_exact(
-					 &old_block.common.logical_assertion, &old_status_intent, old_status_payload,
-					 sizeof(old_status_payload)),
-				 RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_holder_image_intent_snapshot_exact(
-					 &old_block.common.logical_assertion, &old_image_intent, old_image_payload,
-					 sizeof(old_image_payload)),
-				 RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_stage_exact(
-					 &old_status_intent, old_status_intent.first_armed_us + 1),
-				 RESOURCE_X_INTENT_STAGED);
-	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_intent_complete_exact(&old_status_intent));
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_outbound_intent_stage_exact(
-					 &old_image_intent, old_image_intent.first_armed_us + 1),
-				 RESOURCE_X_INTENT_STAGED);
-	UT_ASSERT(cluster_pcm_lock_resource_x_outbound_intent_complete_exact(&old_image_intent));
-	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_holder_pair_drain_prepare_exact(
-			&old_block.common.logical_assertion, UINT64_C(42), 0, 31, &old_source_generation),
-		RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT_EQ(old_source_generation, UINT64_C(91));
-	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_holder_pair_drain_commit_exact(
-			&old_block.common.logical_assertion, UINT64_C(42), 0, 31, old_source_generation),
-		RESOURCE_X_APPLY_APPLIED);
-	if (ut_current_failed != 0)
-		return;
-
-	/* The master has completed old base10 -> authority12.  This holder next
-	 * receives an ordinary image/grant and T1/T2/T3 for acquisition2/final14.
-	 * The clock/BufferDesc proof inputs are fixture observations, not a replay
-	 * of C7's missing old-pair snapshot or a physical bufmgr DROP. */
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_step_exact(
-					 &assertion, 0, 17, 31, 77, 51, 61, UINT64_C(10000), UINT64_C(6000),
-					 UINT64_C(4000), UINT64_C(50), false, 0, &request, &terminal_ref),
-				 RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
-	UT_ASSERT_EQ(request.common.assertion_sequence, UINT64_C(2));
-	ack = make_resource_x_bootstrap_ack_values(&request, UINT64_C(12), UINT32_C(71));
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_accept_ack_exact(
-					 &ack, 0, 61, 77, UINT64_C(4010), &assert_frame),
-				 RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_ASSERT);
-	make_resource_x_remote_join_pair(tag, 1, &grant, &image);
-	retarget_resource_x_remote_join_pair(&grant, &image, UINT64_C(14), UINT64_C(2));
-	{
-		ResourceXRequesterJoinSnapshot join;
-
-		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_join_exact(&image, 0, &join),
-					 RESOURCE_X_APPLY_APPLIED);
-		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_join_exact(&grant, 0, &join),
-					 RESOURCE_X_APPLY_APPLIED);
-	}
-	expected_ref = make_resource_x_acquisition_ref(tag, 1, 17, 2);
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_t1_grant_exact(&expected_ref),
-				 RESOURCE_X_APPLY_APPLIED);
-	memset(&install, 0, sizeof(install));
-	install.ownership_generation = next_generation;
-	install.writer_activation_token = 1;
-	install.resource_x_activation_generation = 2;
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_apply_exact(&expected_ref, &install),
-				 RESOURCE_X_APPLY_APPLIED);
-	memset(&activation, 0, sizeof(activation));
-	activation.ownership_generation = next_generation;
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_requester_activate_exact(&expected_ref, &activation),
-				 RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT(cluster_pcm_lock_resource_x_bootstrap_round_cover_matches_exact(&expected_ref, 31, 77,
-																			  next_generation));
-	if (ut_current_failed != 0)
-		return;
-
-	successor_block.common.base_authority_generation = UINT64_C(14);
-	successor_block.common.authority_generation = UINT64_C(14);
-	successor_block.common.assertion_sequence = next_attempt;
-	UT_ASSERT(
-		resource_x_assertion_init(&tag, next_requester, &successor_block.common.logical_assertion));
-	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_terminal_x_revoke_claim_exact(
-			&successor_block, 0, 77, next_generation, 1, 9, UINT64_C(4100), &lineage, &revoke),
-		RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT_EQ(lineage.final_authority_generation, UINT64_C(14));
-	make_resource_x_remote_join_pair(tag, next_requester, &grant, &image);
-	retarget_resource_x_remote_join_pair(&grant, &image, UINT64_C(16), next_attempt);
-	image.common.ordered_lane = 0;
-	set_resource_x_test_source_fence(image.body.image_envelope.source_fence, next_generation,
-									 PCM_STATE_X);
-	image.body.image_envelope.source_carrier_generation = next_generation + 1;
-	canonicalize_resource_x_test_image(&image);
-	status.common = successor_block.common;
-	status.common.source_candidate = 0;
-	status.common.retain_pi_if_dirty = 0;
-	status.common.outcome = RESOURCE_X_OUTCOME_OK;
-	status.common.flags = RESOURCE_X_COMMON_FLAG_PI_ESTABLISHED;
-	memcpy(status.body.blocked_to_n.source_fence, image.body.image_envelope.source_fence,
-		   sizeof(status.body.blocked_to_n.source_fence));
-	status.body.blocked_to_n.source_carrier_generation = next_generation + 1;
-	status.body.blocked_to_n.requester_target_generation = next_attempt;
-	status.body.blocked_to_n.page_scn_lsn = image.body.image_envelope.page_scn_lsn;
-	status.body.blocked_to_n.dependency_count = image.body.image_envelope.dependency_count;
-	memcpy(status.body.blocked_to_n.dependencies, image.body.image_envelope.dependencies,
-		   sizeof(status.body.blocked_to_n.dependencies));
-	status.body.blocked_to_n.source_proof_crc32c = image.common.semantic_crc32c;
-	status.body.blocked_to_n.page_checksum = image.body.image_envelope.page_checksum;
-	revoking.generation = next_generation;
-	revoking.reservation_token = revoke.reservation_token + 1;
-	if (ut_current_failed != 0)
-		return;
-	if (next_generation <= UINT64_C(91))
-		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_source_exact(&successor_block, 0,
-																		 &status, &image, NULL),
-					 RESOURCE_X_APPLY_STALE);
-	stale = revoke;
-	stale.owner_procno++;
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact(
-					 &successor_block, 0, &status, &image, &revoking, &stale, NULL),
-				 RESOURCE_X_APPLY_STALE);
-	if (next_requester == 2 && next_attempt <= UINT64_C(42)) {
-		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact(
-						 &successor_block, 0, &status, &image, &revoking, &revoke, NULL),
-					 RESOURCE_X_APPLY_STALE);
-		return;
-	}
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact(
-					 &successor_block, 0, &status, &image, &revoking, &revoke, NULL),
-				 RESOURCE_X_APPLY_APPLIED);
-	if (ut_current_failed != 0)
-		return;
-	/* A delayed old DRAIN is idempotent, not permission to remove the new
-	 * pending pair or to recreate the old outbound intents. */
-	old_source_generation = UINT64_MAX;
-	UT_ASSERT_EQ(
-		cluster_pcm_lock_resource_x_holder_pair_drain_prepare_exact(
-			&old_block.common.logical_assertion, UINT64_C(42), 0, 31, &old_source_generation),
-		RESOURCE_X_APPLY_DUPLICATE);
-	UT_ASSERT_EQ(old_source_generation, UINT64_C(0));
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_holder_image_exact(
-					 &successor_block.common.logical_assertion, &old_image),
-				 RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT_EQ(old_image.common.assertion_sequence, next_attempt);
-	UT_ASSERT_EQ(old_image.common.authority_generation, UINT64_C(15));
-	UT_ASSERT_EQ(old_image.body.image_envelope.source_carrier_generation, next_generation + 1);
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_holder_image_intent_snapshot_exact(
-					 &successor_block.common.logical_assertion, &old_image_intent,
-					 old_image_payload, sizeof(old_image_payload)),
-				 RESOURCE_X_APPLY_NOT_FOUND);
-}
-
-UT_TEST(test_resource_x_terminal_local_owner_serializes_recycle_and_revoke)
-{
-	check_resource_x_terminal_local_owner_recycle_and_revoke(0, 0, 43, false);
-}
-
-UT_TEST(test_resource_x_drained_drop_pair_distinct_authority_control)
-{
-	check_resource_x_terminal_local_owner_recycle_and_revoke(3, 93, 43, false);
-}
-
-UT_TEST(test_resource_x_drained_drop_pair_allows_different_successor_requester)
-{
-	/* Requester-local attempt numbers cannot order different requesters.  The
-	 * old pair is fully drained before the existing exact successor owner acts. */
-	check_resource_x_terminal_local_owner_recycle_and_revoke(3, 91, 43, false);
-}
-
-UT_TEST(test_resource_x_drained_drop_pair_allows_lower_descriptor_generation)
-{
-	/* A newly allocated BufferDesc starts a distinct local generation domain.
-	 * Its smaller numeric generation must not stand in for old protocol debt. */
-	check_resource_x_terminal_local_owner_recycle_and_revoke(2, 1, 43, false);
-}
-
-UT_TEST(test_resource_x_drained_drop_pair_allows_other_requester_lower_attempt)
-{
-	check_resource_x_terminal_local_owner_recycle_and_revoke(3, 1, 1, false);
-}
-
-UT_TEST(test_resource_x_drained_drop_pair_rejects_old_requester_attempt)
-{
-	check_resource_x_terminal_local_owner_recycle_and_revoke(2, 1, 42, false);
-}
-
-UT_TEST(test_resource_x_drained_drop_pair_requires_new_terminal_authority)
-{
-	check_resource_x_terminal_local_owner_recycle_and_revoke(0, 0, 43, true);
 }
 
 UT_TEST(test_resource_x_bootstrap_round_waits_only_for_exact_target_install)
@@ -9992,169 +9726,6 @@ complete_install_observer_cycle(const ResourceXAssertion *assertion, unsigned cy
 	complete_install_observer_cycle_mode(assertion, cycle, first, caller, observed, false);
 }
 
-UT_TEST(test_resource_x_completed_aux_direct_init_is_not_failed_authority)
-{
-	ResourceXAssertion assertion;
-	ResourceXTargetInstallContinuation follow;
-	ResourceXCallerWitness caller = { 0 };
-	ResourceXCallerWitness saved;
-	ClusterPcmOwnSnapshot observed;
-	ResourceXAcquisitionRef terminal;
-	BufferTag tag = make_tag(296);
-	unsigned char unchanged[sizeof(fake_pcm_entries)];
-
-	tag.forkNum = VISIBILITYMAP_FORKNUM;
-	reset_fake_pcm_runtime(4);
-	cluster_node_id = 1;
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
-				 RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT(resource_x_assertion_init(&tag, 1, &assertion));
-	complete_install_observer_cycle_mode(&assertion, 0, &follow, &caller, &observed, true);
-	if (ut_current_failed)
-		return;
-	saved = caller;
-	UT_ASSERT(follow.capture_flags & RESOURCE_X_TARGET_INSTALL_CAPTURE_DIRECT_INIT);
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &caller),
-				 RESOURCE_X_APPLY_DUPLICATE);
-	UT_ASSERT_EQ(caller.failed_attempt, UINT64_C(0));
-	UT_ASSERT_EQ(observed.pcm_state, PCM_STATE_N);
-	UT_ASSERT_EQ(observed.generation, UINT64_C(2));
-	/* The complete real install/settlement is not a failed attempt. The
-	 * direct-init consumer needs a non-authoritative return to its pin owner. */
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_target_install_classify_exact(
-					 &follow, &observed, &terminal),
-				 RESOURCE_X_TARGET_INSTALL_RECOVERY_BLOCKED);
-	UT_ASSERT_EQ(terminal.acquisition_generation, UINT64_C(0));
-	memcpy(unchanged, &fake_pcm_entries, sizeof(unchanged));
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_aux_creation_reobserve_exact(
-					 &assertion, 0, 17, 31, 77, 51, 61, &saved, 0, 12, &observed),
-				 RESOURCE_X_APPLY_APPLIED);
-	/* First foreground observation can occur only after this entire cycle. */
-	memset(&caller, 0, sizeof(caller));
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_aux_creation_reobserve_exact(
-					 &assertion, 0, 17, 31, 77, 51, 61, &caller, 0, 12, &observed),
-				 RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT_EQ(memcmp(unchanged, &fake_pcm_entries, sizeof(unchanged)), 0);
-	for (unsigned axis = 0; axis < 12; axis++) {
-		ResourceXCallerWitness changed = saved;
-		ClusterPcmOwnSnapshot physical = observed;
-		ResourceXApplyResult result;
-
-		switch (axis) {
-		case 0:
-			changed.entry_binding_generation++;
-			break;
-		case 1:
-			changed.joined_request.logical_assertion.resource.blockNum++;
-			break;
-		case 2:
-			changed.master_node++;
-			break;
-		case 3:
-			changed.joined_request.resource_formation++;
-			break;
-		case 4:
-			changed.joined_request.master_session_incarnation++;
-			break;
-		case 5:
-			changed.r4_record_generation++;
-			break;
-		case 6:
-			changed.joined_request.sender_connection_generation++;
-			break;
-		case 7:
-			changed.master_ingress_connection_generation++;
-			break;
-		case 8:
-			changed.failed_attempt = saved.joined_request.assertion_sequence;
-			break;
-		case 9:
-			physical.generation = UINT64_MAX;
-			break;
-		case 10:
-			physical.generation = 0;
-			physical.reservation_token = 12;
-			physical.flags = PCM_OWN_FLAG_GRANT_PENDING;
-			break;
-		case 11:
-			physical.generation = 1;
-			break;
-		}
-		result = cluster_pcm_lock_resource_x_aux_creation_reobserve_exact(
-			&assertion, 0, 17, 31, 77, 51, 61, &changed, 0, 12, &physical);
-		UT_ASSERT(result != RESOURCE_X_APPLY_APPLIED);
-		UT_ASSERT_EQ(memcmp(unchanged, &fake_pcm_entries, sizeof(unchanged)), 0);
-	}
-}
-
-UT_TEST(test_resource_x_aux_creation_reobserve_preserves_live_source_owner_and_successor)
-{
-	ResourceXAssertion assertion;
-	ResourceXTargetInstallContinuation follow;
-	ResourceXCallerWitness caller = { 0 }, late = { 0 };
-	ClusterPcmOwnSnapshot observed;
-	ResourceXDecodedFrame request;
-	ResourceXAcquisitionRef terminal;
-	BufferTag tag = make_tag(296);
-	unsigned char unchanged[sizeof(fake_pcm_entries)];
-
-	tag.forkNum = VISIBILITYMAP_FORKNUM;
-	reset_fake_pcm_runtime(4);
-	cluster_node_id = 1;
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_gate_bind_formation_exact(17),
-				 RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT(resource_x_assertion_init(&tag, 1, &assertion));
-	defer_observer_settlement = true;
-	complete_install_observer_cycle_mode(&assertion, 0, &follow, &caller, &observed, true);
-	if (ut_current_failed)
-		return;
-	memcpy(unchanged, &fake_pcm_entries, sizeof(unchanged));
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_aux_creation_reobserve_exact(
-					 &assertion, 0, 17, 31, 77, 51, 61, &caller, 0, 12, &observed),
-				 RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT_EQ(memcmp(unchanged, &fake_pcm_entries, sizeof(unchanged)), 0);
-	commit_deferred_observer_settlement();
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_step_exact(
-					 &assertion, 0, 17, 31, 77, 51, 61, 10000000, 9000000, 350, 50, false, 0,
-					 &request, &terminal),
-				 RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
-	memcpy(unchanged, &fake_pcm_entries, sizeof(unchanged));
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_aux_creation_reobserve_exact(
-					 &assertion, 0, 17, 31, 77, 51, 61, &caller, 0, 12, &observed),
-				 RESOURCE_X_APPLY_APPLIED);
-	observed.tag.relNumber++; /* the old unpinned descriptor was reused */
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_aux_creation_reobserve_exact(
-					 &assertion, 0, 17, 31, 77, 51, 61, &caller, 0, 12, &observed),
-				 RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_aux_creation_reobserve_exact(
-					 &assertion, 0, 17, 31, 77, 51, 61, &late, 0, 12, &observed),
-				 RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT_EQ(memcmp(unchanged, &fake_pcm_entries, sizeof(unchanged)), 0);
-	/* A late foreground caller may already have observed the successor. */
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_caller_observe_exact(&assertion, 17, 31, 77, &late),
-				 RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_aux_creation_reobserve_exact(
-					 &assertion, 0, 17, 31, 77, 51, 61, &late, 0, 12, &observed),
-				 RESOURCE_X_APPLY_APPLIED);
-	{
-		ResourceXDecodedFrame bad_ack, dispatch;
-
-		bad_ack = make_resource_x_bootstrap_ack_values(&request, 9, 71);
-		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_bootstrap_round_accept_ack_exact(
-						 &bad_ack, 0, 62, 77, 1201, &dispatch),
-					 RESOURCE_X_BOOTSTRAP_ROUND_FAIL_CLOSED);
-		memcpy(unchanged, &fake_pcm_entries, sizeof(unchanged));
-		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_aux_creation_reobserve_exact(
-						 &assertion, 0, 17, 31, 77, 51, 61, &caller, 0, 12, &observed),
-					 RESOURCE_X_APPLY_RECOVERY_BLOCKED);
-		memset(&late, 0, sizeof(late));
-		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_aux_creation_reobserve_exact(
-						 &assertion, 0, 17, 31, 77, 51, 61, &late, 0, 12, &observed),
-					 RESOURCE_X_APPLY_RECOVERY_BLOCKED);
-		UT_ASSERT_EQ(memcmp(unchanged, &fake_pcm_entries, sizeof(unchanged)), 0);
-	}
-}
-
 UT_TEST(test_resource_x_completed_install_observer_discards_multiple_retired_cycles)
 {
 	ResourceXAssertion assertion;
@@ -11527,8 +11098,6 @@ UT_TEST(test_resource_x_terminal_remote_holder_binds_exact_final_authority)
 	ResourceXLocalOwnerHandle revoke;
 	ResourceXBufferInstallProof install;
 	ResourceXBufferActivationProof activation;
-	ClusterPcmOwnSnapshot revoking;
-	ClusterPcmOwnSnapshot dropped;
 	ResourceXBootstrapRoundAction action;
 
 	reset_fake_pcm_runtime(4);
@@ -11629,35 +11198,6 @@ UT_TEST(test_resource_x_terminal_remote_holder_binds_exact_final_authority)
 	successor_block.common.authority_generation = UINT64_C(10);
 	UT_ASSERT(!cluster_pcm_lock_resource_x_bootstrap_round_terminal_holder_exact(
 		&successor_block, 0, 77, 91, &lineage));
-
-	/* Aux DROP's final consumer binds the same delegated successor too. */
-	successor_block.common.base_authority_generation = 11;
-	successor_block.common.authority_generation = 13;
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_claim_exact(
-					 &successor_block, 0, 77, 91, 19, 9, UINT64_C(140), &lineage, &revoke),
-				 RESOURCE_X_APPLY_APPLIED);
-	memset(&revoking, 0, sizeof(revoking));
-	revoking.tag = tag;
-	revoking.generation = 91;
-	revoking.reservation_token = 20;
-	revoking.pcm_state = PCM_STATE_X;
-	revoking.flags = PCM_OWN_FLAG_REVOKING;
-	dropped = revoking;
-	dropped.generation = 92;
-	dropped.pcm_state = PCM_STATE_N;
-	dropped.flags = 0;
-	successor_block.common.authority_generation++;
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_finish_drop_exact(
-					 &successor_block, 0, 77, &revoking, &dropped, &revoke),
-				 RESOURCE_X_APPLY_STALE);
-	UT_ASSERT(
-		cluster_pcm_lock_resource_x_bootstrap_round_cover_matches_exact(&expected_ref, 31, 77, 91));
-	successor_block.common.authority_generation--;
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_finish_drop_exact(
-					 &successor_block, 0, 77, &revoking, &dropped, &revoke),
-				 RESOURCE_X_APPLY_APPLIED);
-	UT_ASSERT(!cluster_pcm_lock_resource_x_bootstrap_round_cover_matches_exact(&expected_ref, 31,
-																			   77, 91));
 }
 
 static ResourceXDecodedFrame
@@ -11955,10 +11495,11 @@ setup_pi_write_master_with_holders(BufferTag tag, uint32 holders)
 }
 
 /* Build a valid local SETTLED directory record, then release its physical
- * N/X state.  The relation-role fixture uses this to prove that terminal
- * history remains directory debt without reopening local work. */
+ * N/X state.  Still called by other translation units that include this
+ * file (test_cluster_ko_relation_scan.c and
+ * test_cluster_resource_x_acquire_ingress.c). */
 static void
-setup_local_settled_terminal_without_physical(BufferTag tag)
+pg_attribute_unused() setup_local_settled_terminal_without_physical(BufferTag tag)
 {
 	ResourceXDecodedFrame assertion, settlement;
 	ResourceXDurableProof durable = { 0 };
@@ -20012,9 +19553,6 @@ check_resource_x_prepared_retain_episode_mode(uint64 old_generation, int old_req
 	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_prepared_x_source_exact(
 					 &block, 0, &status, &image, &stale_revoking, &owner, NULL),
 				 RESOURCE_X_APPLY_STALE);
-	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact(
-					 &block, 0, &status, &image, &revoking, &owner, NULL),
-				 RESOURCE_X_APPLY_STALE);
 	UT_ASSERT_EQ(
 		cluster_pcm_lock_resource_x_block_to_n_prepared_x_source_exact(&block, 0, &status, &image,
 																	   &revoking, &owner, NULL),
@@ -20956,11 +20494,15 @@ check_resource_x_self_master_source_episode(bool with_history, ForkNumber fork,
 	revoking.flags = PCM_OWN_FLAG_REVOKING;
 	revoking.pcm_state = (uint8)PCM_STATE_X;
 
-	/* The local GRD supplies the authority for both self-master finish modes. */
-	if (fork == VISIBILITYMAP_FORKNUM)
-		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact(
+	/* FSM forks are explicitly refused by the prepared RETAIN path. */
+	if (!retain) {
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_prepared_x_source_exact(
 						 &block, 0, &status, &image, &revoking, &owner, NULL),
-					 RESOURCE_X_APPLY_STALE);
+					 RESOURCE_X_APPLY_INVALID);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_terminal_x_revoke_release_exact(&owner),
+					 RESOURCE_X_APPLY_APPLIED);
+		return;
+	}
 	if (with_history && holder_generation <= 60) {
 		ResourceXLocalOwnerHandle stale_owner = owner;
 		ClusterPcmOwnSnapshot stale_revoking = revoking;
@@ -20970,30 +20512,16 @@ check_resource_x_self_master_source_episode(bool with_history, ForkNumber fork,
 			RESOURCE_X_APPLY_STALE);
 		stale_owner.owner_procno++;
 		stale_revoking.reservation_token++;
-		if (retain) {
-			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_prepared_x_source_exact(
-							 &block, 0, &status, &image, &revoking, &stale_owner, NULL),
-						 RESOURCE_X_APPLY_STALE);
-			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_prepared_x_source_exact(
-							 &block, 0, &status, &image, &stale_revoking, &owner, NULL),
-						 RESOURCE_X_APPLY_STALE);
-		} else {
-			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact(
-							 &block, 0, &status, &image, &revoking, &stale_owner, NULL),
-						 RESOURCE_X_APPLY_STALE);
-			UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact(
-							 &block, 0, &status, &image, &stale_revoking, &owner, NULL),
-						 RESOURCE_X_APPLY_STALE);
-		}
-	}
-	if (retain)
 		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_prepared_x_source_exact(
-						 &block, 0, &status, &image, &revoking, &owner, NULL),
-					 RESOURCE_X_APPLY_APPLIED);
-	else
-		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact(
-						 &block, 0, &status, &image, &revoking, &owner, NULL),
-					 RESOURCE_X_APPLY_APPLIED);
+						 &block, 0, &status, &image, &revoking, &stale_owner, NULL),
+					 RESOURCE_X_APPLY_STALE);
+		UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_prepared_x_source_exact(
+						 &block, 0, &status, &image, &stale_revoking, &owner, NULL),
+					 RESOURCE_X_APPLY_STALE);
+	}
+	UT_ASSERT_EQ(cluster_pcm_lock_resource_x_block_to_n_prepared_x_source_exact(
+					 &block, 0, &status, &image, &revoking, &owner, NULL),
+				 RESOURCE_X_APPLY_APPLIED);
 	UT_ASSERT_EQ(cluster_pcm_lock_query(tag), PCM_LOCK_MODE_X);
 	if (with_history && !ut_current_failed) {
 		ResourceXAssertion old_assertion;
@@ -28643,7 +28171,7 @@ int
 main(void)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	UT_PLAN(432);
+	UT_PLAN(424);
 	/* Observe the actual startup state before any runtime fixture overrides
 	 * the postmaster GUC or initializes shared PCM state and counters. */
 	UT_RUN(test_pcm_grd_max_entries_default_is_minus_one);
@@ -28787,12 +28315,6 @@ main(void)
 	UT_RUN(test_resource_x_pre_assert_authority_drift_cannot_discard_admitted_capable_round);
 	UT_RUN(test_resource_x_direct_init_observer_is_join_only_and_keeps_round_deadline);
 	UT_RUN(test_resource_x_terminal_local_owner_serializes_recycle_and_revoke);
-	UT_RUN(test_resource_x_drained_drop_pair_distinct_authority_control);
-	UT_RUN(test_resource_x_drained_drop_pair_allows_different_successor_requester);
-	UT_RUN(test_resource_x_drained_drop_pair_allows_lower_descriptor_generation);
-	UT_RUN(test_resource_x_drained_drop_pair_allows_other_requester_lower_attempt);
-	UT_RUN(test_resource_x_drained_drop_pair_rejects_old_requester_attempt);
-	UT_RUN(test_resource_x_drained_drop_pair_requires_new_terminal_authority);
 	UT_RUN(test_resource_x_bootstrap_round_waits_only_for_exact_target_install);
 	UT_RUN(test_resource_x_pre_t1_reservation_declines_optional_install_capture);
 	UT_RUN(test_resource_x_bootstrap_round_waits_across_exact_post_t3_cover_window);
@@ -28802,8 +28324,6 @@ main(void)
 	UT_RUN(test_resource_x_target_install_wait_uses_receipt_and_fixed_deadline);
 	UT_RUN(test_resource_x_target_install_preuse_successor_never_grants_old_receipt);
 	UT_RUN(test_resource_x_target_install_capture_during_revoke_retries_same_token_n);
-	UT_RUN(test_resource_x_completed_aux_direct_init_is_not_failed_authority);
-	UT_RUN(test_resource_x_aux_creation_reobserve_preserves_live_source_owner_and_successor);
 	UT_RUN(test_resource_x_completed_install_observer_discards_multiple_retired_cycles);
 	UT_RUN(test_resource_x_completed_install_wait_reregisters_after_multiple_cycles);
 	UT_RUN(test_resource_x_round_wait_reobserves_completed_retirement);

@@ -428,13 +428,12 @@ cluster_pcm_x_resource_x_r8_snapshot_exact(const BufferTag *tag, uint64 old_form
 /*
  * Process-local evidence for a reversible finish-revoke refusal.  The DATA
  * worker fills this from the same header-lock sample that chose BUSY, so GCS
- * can correlate the exact ticket/image with the actual VM/FSM pin, I/O, or
+ * can correlate the exact ticket/image with the actual I/O, content-lock, or
  * ownership-lifecycle branch.  This is diagnostics only; it is never sent on
  * wire or persisted.
  */
 typedef enum ClusterPcmOwnFinishRefusalReason {
 	CLUSTER_PCM_OWN_FINISH_REFUSAL_NONE = 0,
-	CLUSTER_PCM_OWN_FINISH_REFUSAL_VM_FSM_PINNED,
 	CLUSTER_PCM_OWN_FINISH_REFUSAL_IO_IN_PROGRESS,
 	CLUSTER_PCM_OWN_FINISH_REFUSAL_LIVE_FLAGS,
 	CLUSTER_PCM_OWN_FINISH_REFUSAL_CONTENT_LOCK,
@@ -515,20 +514,6 @@ cluster_pcm_x_activation_fence_open(uint64 writer_activation_token,
 									uint64 resource_x_activation_generation)
 {
 	return writer_activation_token == 0 && resource_x_activation_generation == 0;
-}
-
-/* FSM readers may consume bytes under a pin alone.  Once an exact revoke
- * is published, a first passive pin must therefore serialize with that
- * publication under the BufferDesc header lock and retry without changing
- * refcount.  Existing pins predate the fence and are drained separately
- * before retained intent; no new ownership state is introduced here. */
-static inline bool
-cluster_pcm_x_aux_pin_admission_allowed(bool runtime_active, bool tracked, ForkNumber forknum,
-										uint32 flags)
-{
-	bool auxiliary = forknum == FSM_FORKNUM;
-
-	return !runtime_active || !tracked || !auxiliary || (flags & PCM_OWN_FLAG_REVOKING) == 0;
 }
 
 /* Auxiliary processes (MyBackendId == InvalidBackendId) have no normal
@@ -756,23 +741,20 @@ cluster_pcm_x_grant_reservation_kind(const ClusterPcmOwnSnapshot *live,
 	return CLUSTER_PCM_X_GRANT_RESERVATION_INVALID;
 }
 
-/* VM bytes are protected by the content lock. A passive VM pin, like a
- * main-fork pin, keeps the descriptor mapped across ownership changes. */
+/* Every PCM-tracked fork (main, init, visibility map, and space) retains its
+ * mapped PI descriptor across ownership revokes.  FSM is outside PCM
+ * ownership and is explicitly classified INVALID. */
 typedef enum ClusterPcmXRevokeFinishMode {
 	CLUSTER_PCM_X_REVOKE_FINISH_INVALID = 0,
-	CLUSTER_PCM_X_REVOKE_FINISH_RETAIN,
-	CLUSTER_PCM_X_REVOKE_FINISH_DROP,
-	CLUSTER_PCM_X_REVOKE_FINISH_BUSY
+	CLUSTER_PCM_X_REVOKE_FINISH_RETAIN
 } ClusterPcmXRevokeFinishMode;
 
 static inline ClusterPcmXRevokeFinishMode
-cluster_pcm_x_revoke_finish_mode(const BufferTag *tag, uint32 shared_refcount)
+cluster_pcm_x_revoke_finish_mode(const BufferTag *tag)
 {
-	if (tag == NULL || tag->forkNum < MAIN_FORKNUM || tag->forkNum > MAX_FORKNUM)
+	if (tag == NULL || tag->forkNum < MAIN_FORKNUM || tag->forkNum > MAX_FORKNUM
+		|| tag->forkNum == FSM_FORKNUM)
 		return CLUSTER_PCM_X_REVOKE_FINISH_INVALID;
-	if (tag->forkNum == FSM_FORKNUM)
-		return shared_refcount == 0 ? CLUSTER_PCM_X_REVOKE_FINISH_DROP
-									: CLUSTER_PCM_X_REVOKE_FINISH_BUSY;
 	return CLUSTER_PCM_X_REVOKE_FINISH_RETAIN;
 }
 
@@ -1117,12 +1099,11 @@ cluster_bufmgr_pcm_own_abort_x_reservation(BufferDesc *buf, const ClusterPcmOwnS
  * grant lifecycle, but uses the same ownership generation/token substrate.
  * Begin accepts passive PG pins: they are not PCM holders.  Finish is legal
  * only after the caller has staged the immutable source bytes identified by
- * expected_lsn.  It changes exact S/X to N and bumps generation once.  Main
- * and init forks keep a valid PI-shaped descriptor plus the exact REVOKING
- * token; the matching DRAIN releases that retained copy.  VM/FSM instead
- * require refcount zero under exclusive mapping authority and drop the
- * mapping at commit, because their pin-only readers do not take a content
- * lock and could otherwise observe stale retained bytes. */
+ * expected_lsn.  It changes exact S/X to N and bumps generation once.
+ * Tracked forks (main, init, visibility map, and space) keep a valid
+ * PI-shaped descriptor plus the exact REVOKING token; the matching DRAIN
+ * releases that retained copy.  FSM forks are outside PCM ownership and are
+ * refused as INVALID. */
 extern ClusterPcmOwnResult
 cluster_bufmgr_pcm_own_begin_x_revoke(BufferDesc *buf, const ClusterPcmOwnSnapshot *expected_x,
 									  ClusterPcmOwnSnapshot *out_revoking);
@@ -1146,9 +1127,6 @@ cluster_bufmgr_pcm_own_try_drain_held_x_revoke(const ClusterPcmOwnHeldXRevoke *h
 extern ClusterPcmOwnResult
 cluster_bufmgr_pcm_own_try_drain_held_x_revoke_observed(const ClusterPcmOwnHeldXRevoke *held,
 														ClusterPcmOwnFinishRefusal *out_refusal);
-extern ClusterPcmOwnResult
-cluster_bufmgr_pcm_own_try_drain_drop_x_revoke(BufferDesc *buf,
-											   const ClusterPcmOwnSnapshot *expected_revoking);
 extern ClusterPcmOwnResult cluster_bufmgr_pcm_own_finish_held_x_revoke_retain(
 	ClusterPcmOwnHeldXRevoke *held, XLogRecPtr expected_lsn, ClusterPcmOwnSnapshot *out_retained,
 	ClusterPcmOwnFinishRefusal *out_refusal, const ResourceXSourceWalRetainedV1 *retained_wal);

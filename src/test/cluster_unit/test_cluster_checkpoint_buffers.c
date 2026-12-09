@@ -40,9 +40,9 @@ volatile uint32 InterruptHoldoffCount, QueryCancelHoldoffCount, CritSectionCount
 static Latch latch;
 Latch *MyLatch = &latch;
 static sigjmp_buf error_boundary;
-static bool allow_pin[NB], retained[NB], content[NB];
+static bool retained[NB], content[NB];
 static bool defer_flush[NB], clean_on_lock;
-static unsigned pins[NB], flushes[NB], probe[NB], waits, absorbs, writebacks;
+static unsigned pins[NB], flushes[NB], waits, absorbs, writebacks;
 static unsigned release_at;
 static bool cancel_wait, peer_write, recycle_peer, error_write, retain_on_lock, fresh_dirty;
 
@@ -170,13 +170,6 @@ cluster_bufmgr_pcm_x_retained_image_reuse_blocked_locked(BufferDesc *b, uint32 s
 	UT_ASSERT(s & BM_LOCKED);
 	return retained[b->buf_id];
 }
-static bool
-cluster_bufmgr_pcm_aux_pin_admission_locked(BufferDesc *b)
-{
-	UT_ASSERT(pg_atomic_read_u32(&b->state) & BM_LOCKED);
-	probe[b->buf_id]++;
-	return allow_pin[b->buf_id];
-}
 void
 ResourceOwnerForgetBufferIO(ResourceOwner o pg_attribute_unused(), Buffer b)
 {
@@ -294,7 +287,6 @@ WaitLatch(Latch *l, int e, long timeout, uint32 event)
 	}
 	if (waits >= release_at) {
 		for (i = 0; i < NB; i++) {
-			allow_pin[i] = true;
 			retained[i] = false;
 			defer_flush[i] = false;
 		}
@@ -326,7 +318,6 @@ fixture(void)
 	memset(content, 0, sizeof(content));
 	memset(retained, 0, sizeof(retained));
 	memset(defer_flush, 0, sizeof(defer_flush));
-	memset(probe, 0, sizeof(probe));
 	memset(flushes, 0, sizeof(flushes));
 	memset(&CheckpointStats, 0, sizeof(CheckpointStats));
 	memset(&PendingCheckpointerStats, 0, sizeof(PendingCheckpointerStats));
@@ -340,7 +331,6 @@ fixture(void)
 		b->tag.blockNum = i;
 		pg_atomic_init_u32(&b->state, BM_VALID | BM_TAG_VALID | BM_PERMANENT
 										  | (i < 2 ? BM_DIRTY | BM_JUST_DIRTIED : 0));
-		allow_pin[i] = true;
 	}
 	cluster_enabled = cluster_shared_config = true;
 	clean_on_lock = false;
@@ -358,7 +348,7 @@ needed(int i)
 UT_TEST(test_aux_refusal_owned_until_write)
 {
 	fixture();
-	allow_pin[0] = false;
+	retained[0] = true;
 	BufferSync(CHECKPOINT_IMMEDIATE);
 	UT_ASSERT(!needed(0) && !needed(1));
 	UT_ASSERT_EQ(waits, 2);
@@ -381,7 +371,7 @@ UT_TEST(test_retain_after_pin_releases_before_wait)
 UT_TEST(test_peer_write_and_retag_not_new_obligation)
 {
 	fixture();
-	allow_pin[0] = false;
+	retained[0] = true;
 	peer_write = recycle_peer = fresh_dirty = true;
 	BufferSync(CHECKPOINT_IMMEDIATE);
 	UT_ASSERT_EQ(waits, 2);
@@ -396,7 +386,7 @@ UT_TEST(test_cancel_never_completes_obligation)
 {
 	int escaped;
 	fixture();
-	allow_pin[0] = false;
+	retained[0] = true;
 	cancel_wait = true;
 	escaped = sigsetjmp(error_boundary, 0);
 	if (!escaped)
@@ -410,7 +400,7 @@ UT_TEST(test_legacy_pass_and_complete_profile)
 {
 	fixture();
 	cluster_shared_config = false;
-	allow_pin[0] = false;
+	retained[0] = true;
 	BufferSync(CHECKPOINT_IMMEDIATE);
 	UT_ASSERT(needed(0));
 	UT_ASSERT_EQ(waits, 0);

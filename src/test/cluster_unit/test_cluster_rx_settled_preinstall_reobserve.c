@@ -109,9 +109,7 @@ unexpected_path(const char *name)
 #define gcs_block_resource_x_first_failure_record(f) ((void)(f))
 #define gcs_block_resource_x_target_acquire_internal_trace_impl l3_full_driver
 #define cluster_pcm_lock_resource_x_bootstrap_round_step_observed_exact l3_step_observed_race_hook
-#define gcs_block_resource_x_aux_creation_reobserve_coherent(...) unexpected_path("direct init")
 #define cluster_bufmgr_pcm_own_n_direct_init_candidate_exact(...) unexpected_path("direct init")
-#define ClusterBufferAuxiliaryObservationUnowned(...) unexpected_path("pinless auxiliary")
 #define gcs_block_resource_x_bootstrap_request_stage_exact(...)                                    \
 	unexpected_path("new bootstrap stage")
 #define gcs_block_resource_x_native_assert_stage_exact(...) unexpected_path("new assert stage")
@@ -126,9 +124,7 @@ unexpected_path(const char *name)
 #undef cluster_content_trace_pair_event
 #undef gcs_block_resource_x_native_assert_stage_exact
 #undef gcs_block_resource_x_bootstrap_request_stage_exact
-#undef ClusterBufferAuxiliaryObservationUnowned
 #undef cluster_bufmgr_pcm_own_n_direct_init_candidate_exact
-#undef gcs_block_resource_x_aux_creation_reobserve_coherent
 #undef cluster_pcm_lock_resource_x_bootstrap_round_step_observed_exact
 #undef gcs_block_resource_x_target_acquire_internal_trace_impl
 #undef gcs_block_resource_x_first_failure_record
@@ -259,7 +255,7 @@ run_preinstall_driver_reobserve_case(bool prior_shared, bool shared_from_x_yield
 					   (saved_installed_x_buf_state & ~BM_DIRTY) | BM_VALID | BM_TAG_VALID);
 	pending_concurrent_x_publish = true;
 	driver_res = l3_full_driver(&request_buf, &request_buf.tag, round.r4_record_generation, 0, 0,
-								false, &deadline, NULL, NULL, NULL, &ref);
+								false, &deadline, NULL, &ref);
 	if (pending_concurrent_x_publish) {
 		pending_concurrent_x_publish = false;
 		l3_apply_buf_state(&saved_installed_x_own, saved_installed_x_buf_state);
@@ -347,7 +343,7 @@ UT_TEST(test_settled_preinstall_driver_bounds_non_converging_stale_snapshot)
 	l3_apply_buf_state(&captured_pre_install_own,
 					   (saved_installed_x_buf_state & ~BM_DIRTY) | BM_VALID | BM_TAG_VALID);
 	driver_res = l3_full_driver(&request_buf, &request_buf.tag, round.r4_record_generation, 0, 0,
-								false, &deadline, NULL, NULL, NULL, &ref);
+								false, &deadline, NULL, &ref);
 	l3_apply_buf_state(&saved_installed_x_own, saved_installed_x_buf_state);
 	UT_ASSERT_EQ(driver_res, RESOURCE_X_APPLY_STALE);
 	UT_ASSERT_EQ(deadline, test_deadline_us);

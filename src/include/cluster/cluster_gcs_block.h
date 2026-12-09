@@ -335,17 +335,18 @@ cluster_gcs_resource_x_target_preassert_resample_exact(
 
 /* A direct-init reservation remains non-authoritative.  Durable storage is
  * the ordinary known-new proof; the sole auxiliary exception permits an
- * already-joined remote carrier only for VM/FSM, whose exact retained image
- * is installed by the existing Resource-X target path before X commit. */
+ * already-joined remote carrier only for VM, whose exact retained image is
+ * installed by the existing Resource-X target path before X commit.  FSM
+ * pages are outside PCM ownership, so neither proof may cover one. */
 static inline bool
 GcsBlockResourceXDirectInitProofAllowedExact(const BufferTag *tag, bool durable_proof,
 											 bool remote_proof)
 {
-	if (tag == NULL || durable_proof == remote_proof)
+	if (tag == NULL || tag->forkNum == FSM_FORKNUM || durable_proof == remote_proof)
 		return false;
 	if (durable_proof)
 		return true;
-	return remote_proof && (tag->forkNum == VISIBILITYMAP_FORKNUM || tag->forkNum == FSM_FORKNUM);
+	return remote_proof && tag->forkNum == VISIBILITYMAP_FORKNUM;
 }
 
 /* A clean cached X observation can race one complete type-17 X-to-N
@@ -410,28 +411,6 @@ cluster_gcs_resource_x_target_retained_predecessor_retry_exact(
 		|| live_n->reservation_token == UINT64_MAX
 		|| live_n->reservation_token <= before_x->reservation_token
 		|| live_n->writer_activation_token != 0 || live_n->resource_x_activation_generation != 0)
-		return false;
-	return true;
-}
-
-/* An exact undrained retained pair may coexist briefly with the clean
- * N+CURRENT successor produced by VM/FSM DROP.  This classifier grants no
- * authority and does not consume the pair: it only permits the ordinary
- * empty bootstrap-round step to observe the predecessor and return
- * PREDECESSOR_WAIT.  N+PI remains owned by SourceSettlement's physical
- * retained-release interlock. */
-static inline bool
-cluster_gcs_resource_x_target_undrained_current_predecessor_exact(
-	bool retained_pair_exact, bool retained_buffer_exact,
-	ClusterPcmOwnResult current_candidate_result, const ClusterPcmOwnSnapshot *current_n)
-{
-	if (!retained_pair_exact || retained_buffer_exact
-		|| current_candidate_result != CLUSTER_PCM_OWN_OK || current_n == NULL
-		|| current_n->pcm_state != (uint8)PCM_STATE_N || current_n->flags != 0
-		|| current_n->generation == 0 || current_n->generation == UINT64_MAX
-		|| current_n->reservation_token == 0 || current_n->reservation_token == UINT64_MAX
-		|| current_n->writer_activation_token != 0
-		|| current_n->resource_x_activation_generation != 0)
 		return false;
 	return true;
 }
@@ -4849,12 +4828,6 @@ extern ResourceXApplyResult cluster_gcs_resource_x_target_acquire_until_exact(
 	BufferDesc *buf, const BufferTag *expected_resource, uint64 r4_record_generation,
 	uint64 *absolute_deadline_us_io, bool *pass_deferred, ResourceXAcquisitionRef *ref_out);
 
-/* Only a deliberate, unpinned VM/FSM handoff owner may opt into this entry.
- * NOT_FOUND plus context->reobserve exports no authority and requires the
- * upper handle owner to repin by the original tag before trying again. */
-extern ResourceXApplyResult cluster_gcs_resource_x_target_acquire_reobserve_exact(
-	BufferDesc *buf, const BufferTag *expected_resource, uint64 r4_record_generation,
-	ResourceXAuxiliaryAcquireContext *context, ResourceXAcquisitionRef *ref_out);
 extern ResourceXApplyResult cluster_gcs_resource_x_target_evict_prepare_exact(
 	const BufferTag *tag, const ClusterPcmOwnSnapshot *exact_x, uint64 r4_record_generation,
 	uint64 reservation_token, const ClusterPageWalBindingV1 *wal,
@@ -4865,13 +4838,11 @@ cluster_gcs_resource_x_target_evict_publish_exact(ResourceXTargetEvictionPlan *p
 												  bool *retry_pending_out);
 extern ResourceXApplyResult
 cluster_gcs_resource_x_target_evict_abort_exact(ResourceXTargetEvictionPlan *plan);
-/* Optional process-local disposition, not authority: only NOT_FOUND plus
- * creation_reobserve_out=true proves a consumed auxiliary creation may be
- * relooked up by its original unpinned caller. Bare NOT_FOUND is an error. */
+/* NOT_FOUND exports no authority and is an error for the direct-init creator. */
 extern ResourceXApplyResult cluster_gcs_resource_x_target_direct_init_acquire_exact(
 	BufferDesc *buf, const BufferTag *expected_resource, uint64 r4_record_generation,
 	uint64 direct_init_ownership_generation, uint64 direct_init_reservation_token,
-	bool *creation_reobserve_out, ResourceXAcquisitionRef *ref_out);
+	ResourceXAcquisitionRef *ref_out);
 extern ResourceXApplyResult cluster_gcs_resource_x_target_direct_init_join_exact(
 	BufferDesc *buf, const BufferTag *expected_resource, uint64 direct_init_ownership_generation,
 	uint64 direct_init_reservation_token, ResourceXAcquisitionRef *ref_out);

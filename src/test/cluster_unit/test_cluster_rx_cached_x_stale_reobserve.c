@@ -303,9 +303,7 @@ unexpected_path(const char *name)
 #define gcs_block_resource_x_target_acquire_internal_trace_impl cx_full_driver
 #define cluster_pcm_lock_resource_x_bootstrap_round_step_observed_exact cx_step_observed_race_hook
 #define cluster_pcm_lock_resource_x_bootstrap_round_wait_caller_exact cx_wait_caller_hook
-#define gcs_block_resource_x_aux_creation_reobserve_coherent(...) unexpected_path("direct init")
 #define cluster_bufmgr_pcm_own_n_direct_init_candidate_exact(...) unexpected_path("direct init")
-#define ClusterBufferAuxiliaryObservationUnowned(...) unexpected_path("pinless auxiliary")
 #define gcs_block_resource_x_bootstrap_request_stage_exact cx_bootstrap_request_stage_hook
 #define gcs_block_resource_x_native_assert_stage_exact(...) unexpected_path("new assert stage")
 #define cluster_content_trace_pair_event(buf, event, value) ((void)0)
@@ -319,9 +317,7 @@ unexpected_path(const char *name)
 #undef cluster_content_trace_pair_event
 #undef gcs_block_resource_x_native_assert_stage_exact
 #undef gcs_block_resource_x_bootstrap_request_stage_exact
-#undef ClusterBufferAuxiliaryObservationUnowned
 #undef cluster_bufmgr_pcm_own_n_direct_init_candidate_exact
-#undef gcs_block_resource_x_aux_creation_reobserve_coherent
 #undef cluster_pcm_lock_resource_x_bootstrap_round_wait_caller_exact
 #undef cluster_pcm_lock_resource_x_bootstrap_round_step_observed_exact
 #undef gcs_block_resource_x_target_acquire_internal_trace_impl
@@ -410,8 +406,8 @@ UT_TEST(test_cached_x_downgraded_to_s_empty_round_reobserves)
 	deadline = test_deadline_us;
 	pending_race_action = CX_RACE_EVICT_TO_S;
 	stop_after_verified_wait = true;
-	driver_res = cx_full_driver(&request_buf, &request_buf.tag, 77, 0, 0, false, &deadline, NULL,
-								NULL, NULL, &ref);
+	driver_res
+		= cx_full_driver(&request_buf, &request_buf.tag, 77, 0, 0, false, &deadline, NULL, &ref);
 	UT_ASSERT_EQ(first_step_action, RESOURCE_X_BOOTSTRAP_ROUND_REOBSERVE);
 	UT_ASSERT_EQ(second_step_action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
 	UT_ASSERT(!second_step_cached_local_x);
@@ -462,8 +458,8 @@ UT_TEST(test_cached_x_multistep_drift_to_n_empty_round_reobserves)
 	deadline = test_deadline_us;
 	pending_race_action = CX_RACE_EVICT_TO_N_MULTISTEP;
 	stop_after_verified_wait = true;
-	driver_res = cx_full_driver(&request_buf, &request_buf.tag, 77, 0, 0, false, &deadline, NULL,
-								NULL, NULL, &ref);
+	driver_res
+		= cx_full_driver(&request_buf, &request_buf.tag, 77, 0, 0, false, &deadline, NULL, &ref);
 	UT_ASSERT_EQ(first_step_action, RESOURCE_X_BOOTSTRAP_ROUND_REOBSERVE);
 	UT_ASSERT_EQ(second_step_action, RESOURCE_X_BOOTSTRAP_ROUND_DISPATCH_REQUEST);
 	UT_ASSERT(!second_step_cached_local_x);
@@ -499,8 +495,8 @@ UT_TEST(test_cached_x_superseded_by_sibling_unsent_draft_reobserves)
 	deadline = test_deadline_us;
 	pending_race_action = CX_RACE_EVICT_AND_SIBLING_DRAFT;
 	stop_after_verified_wait = true;
-	driver_res = cx_full_driver(&request_buf, &request_buf.tag, 77, 0, 0, false, &deadline, NULL,
-								NULL, NULL, &ref);
+	driver_res
+		= cx_full_driver(&request_buf, &request_buf.tag, 77, 0, 0, false, &deadline, NULL, &ref);
 	UT_ASSERT_EQ(first_step_action, RESOURCE_X_BOOTSTRAP_ROUND_REOBSERVE);
 	UT_ASSERT_EQ(second_step_action, RESOURCE_X_BOOTSTRAP_ROUND_WAIT);
 	UT_ASSERT(!second_step_cached_local_x);
@@ -565,8 +561,8 @@ UT_TEST(test_cached_x_superseded_by_newer_terminal_x_token_and_gen_reobserves)
 	cx_reset_driver_counters(50000);
 	deadline = test_deadline_us;
 	pending_race_action = CX_RACE_EVICT_AND_NEW_TERMINAL_X;
-	driver_res = cx_full_driver(&request_buf, &request_buf.tag, 77, 0, 0, false, &deadline, NULL,
-								NULL, NULL, &ref);
+	driver_res
+		= cx_full_driver(&request_buf, &request_buf.tag, 77, 0, 0, false, &deadline, NULL, &ref);
 	UT_ASSERT_EQ(step_observed_calls, 2);
 	UT_ASSERT_EQ(first_step_action, RESOURCE_X_BOOTSTRAP_ROUND_REOBSERVE);
 	UT_ASSERT_EQ(second_step_action, RESOURCE_X_BOOTSTRAP_ROUND_TERMINAL);
@@ -691,8 +687,8 @@ UT_TEST(test_cached_x_stale_reobserve_respects_deadline_and_stuck_driver_exits)
 	 * round is EMPTY.  Driver must exit cleanly with STALE at original deadline. */
 	cx_reset_driver_counters(12);
 	deadline = test_deadline_us;
-	driver_res = cx_full_driver(&request_buf, &request_buf.tag, 77, 0, 0, false, &deadline, NULL,
-								NULL, NULL, &ref);
+	driver_res
+		= cx_full_driver(&request_buf, &request_buf.tag, 77, 0, 0, false, &deadline, NULL, &ref);
 	UT_ASSERT_EQ(driver_res, RESOURCE_X_APPLY_STALE);
 	UT_ASSERT_EQ(ref.acquisition_generation, 0);
 	UT_ASSERT(step_observed_calls >= 2);

@@ -531,10 +531,7 @@ transition_lock_acquire(LWLock *lock, LWLockMode mode)
 		UT_ASSERT(mode == LW_SHARED || (mode == LW_EXCLUSIVE && transition_drop_active)
 				  || (mode == LW_EXCLUSIVE
 					  && (pg_atomic_read_u32(&transition_buf->state) & (BM_TAG_VALID | BM_VALID))
-							 == BM_TAG_VALID)
-				  || (mode == LW_EXCLUSIVE
-					  && cluster_pcm_x_revoke_finish_mode(&transition_buf->tag, 0)
-							 == CLUSTER_PCM_X_REVOKE_FINISH_DROP));
+							 == BM_TAG_VALID));
 		UT_ASSERT(!transition_mapping_held);
 		if (failed_read_lock_error) {
 			failed_read_lock_error = false;
@@ -1395,8 +1392,6 @@ cluster_pcm_lock_resource_x_acquire_s_source_handoff_exact(const ResourceXDecode
 	((void)(assertion), memset(output, 0, sizeof(*(output))), RESOURCE_X_APPLY_NOT_FOUND)
 #define cluster_pcm_lock_resource_x_holder_image_exact(assertion, output)                          \
 	((void)(assertion), memset(output, 0, sizeof(*(output))), RESOURCE_X_APPLY_NOT_FOUND)
-#define cluster_pcm_lock_resource_x_terminal_x_revoke_finish_drop_exact(...)                       \
-	RESOURCE_X_APPLY_INVALID
 #define cluster_pcm_lock_resource_x_holder_pair_publish_exact(...) source_finish_publish()
 #define gcs_block_resource_x_fail_closed_current() (source_finish_fuses++)
 #define gcs_block_resource_x_terminal_owner_release source_finish_release
@@ -1452,7 +1447,6 @@ retained_drain_consume(ClusterPcmOwnHeldXRevoke held_x_revoke)
 #undef gcs_block_resource_x_terminal_owner_release
 #undef gcs_block_resource_x_fail_closed_current
 #undef cluster_pcm_lock_resource_x_holder_pair_publish_exact
-#undef cluster_pcm_lock_resource_x_terminal_x_revoke_finish_drop_exact
 #undef cluster_pcm_lock_resource_x_holder_image_exact
 #undef cluster_pcm_lock_resource_x_holder_status_exact
 #undef FlushErrorState
@@ -1531,7 +1525,7 @@ source_finish_consume(ClusterPcmOwnHeldXRevoke *input, bool held_source)
 	target_revoke_owner.buffer_ownership_generation = input->revoking.generation;
 	return gcs_block_resource_x_source_finish_owned(
 		&frame, 0, 77, transition_buf, input->revoking, &frame, *input, target_revoke_owner,
-		held_source, held_source, held_source, false, RESOURCE_X_APPLY_APPLIED);
+		held_source, held_source, held_source, RESOURCE_X_APPLY_APPLIED);
 }
 
 static void acquire_source_fixture(BufferDesc *buf, ClusterPcmOwnEntry *entry);
@@ -1551,7 +1545,7 @@ acquire_source_consume(void)
 	block.body.acquire_decision.source_node = acquire_source_holder ? 2 : cluster_node_id;
 	return gcs_block_resource_x_source_finish_owned(
 		&block, 0, 77, transition_buf, acquire_source_prepared, &acquire_source_image, held, owner,
-		false, false, false, false, RESOURCE_X_APPLY_APPLIED);
+		false, false, false, RESOURCE_X_APPLY_APPLIED);
 }
 
 /* Actual background callback with controlled membership/session observations.
@@ -1762,13 +1756,12 @@ static int preassert_iterations;
 static uint64 preassert_now_us;
 static ClusterPcmOwnEntry *preassert_wait_entry;
 static int preassert_sleeps;
-static bool preassert_observation_unowned;
 static int preassert_entry_captures;
 static int preassert_entry_foreign_tag;
 
 static ResourceXApplyResult
 gcs_block_resource_x_target_own_observation_result(const ClusterPcmOwnSnapshot *own,
-												   const BufferTag *resource, bool unowned);
+												   const BufferTag *resource);
 
 static ResourceXApplyResult
 preassert_wait_for_owner(BufferDesc *buf, const ClusterPcmOwnSnapshot *observed, uint64 deadline)
@@ -1829,42 +1822,6 @@ cluster_pcm_lock_resource_x_bootstrap_round_failure_snapshot_exact(
 	return RESOURCE_X_APPLY_NOT_FOUND;
 }
 
-static bool creation_fixture_unowned;
-static bool creation_fixture_change;
-static int creation_fixture_calls;
-static ResourceXApplyResult creation_fixture_result;
-
-bool
-ClusterBufferDirectInitObservationUnowned(Buffer buffer)
-{
-	UT_ASSERT_EQ(buffer, 1);
-	return creation_fixture_unowned;
-}
-
-ResourceXApplyResult
-cluster_pcm_lock_resource_x_aux_creation_reobserve_exact(
-	const ResourceXAssertion *assertion, int32 master_node, uint64 formation, uint64 master_session,
-	uint64 r4_generation, uint32 requester_connection, uint32 master_connection,
-	const ResourceXCallerWitness *caller, uint64 pending_generation, uint64 reservation_token,
-	const ClusterPcmOwnSnapshot *observed)
-{
-	UT_ASSERT_NOT_NULL(assertion);
-	UT_ASSERT_NOT_NULL(caller);
-	UT_ASSERT_NOT_NULL(observed);
-	UT_ASSERT_EQ(master_node, 3);
-	UT_ASSERT_EQ(formation, 2);
-	UT_ASSERT_EQ(master_session, 31);
-	UT_ASSERT_EQ(r4_generation, 6);
-	UT_ASSERT_EQ(requester_connection, 8);
-	UT_ASSERT_EQ(master_connection, 8);
-	UT_ASSERT_EQ(pending_generation, 0);
-	UT_ASSERT_EQ(reservation_token, 1);
-	creation_fixture_calls++;
-	if (creation_fixture_change)
-		pg_atomic_fetch_add_u64(&ClusterPcmOwnArray[0].generation, 1);
-	return creation_fixture_result;
-}
-
 static ConditionVariable predecessor_cv;
 static unsigned predecessor_enrolled, predecessor_sleeps, predecessor_cancelled;
 static void
@@ -1923,11 +1880,6 @@ preassert_consume(BufferDesc *buf, const ClusterPcmOwnSnapshot *initial)
 	bool first_failure_recorded = false;
 	bool diagnostic_deadline_expired = false;
 	bool target_retained_release_inflight = false;
-	bool direct_init = false;
-	bool join_only = false;
-	ResourceXAuxiliaryAcquireContext auxiliary_context;
-	ResourceXAuxiliaryAcquireContext *aux_context
-		= preassert_observation_unowned ? &auxiliary_context : NULL;
 	const char *diagnostic_stage = "own-snapshot";
 
 	memset(&assertion, 0, sizeof(assertion));
@@ -1951,17 +1903,12 @@ preassert_consume(BufferDesc *buf, const ClusterPcmOwnSnapshot *initial)
 		/* The existing outer observer is real production code too.  A later
 		 * tag/readiness loss must return to this owner without reaching an
 		 * entry lookup for the wrong physical observation. */
-		if (preassert_observation_unowned) {
-			result = gcs_block_resource_x_target_own_observation_result(&own, &assertion.resource,
-																		true);
-			if (result != RESOURCE_X_APPLY_APPLIED)
-				return result;
-		}
+		result = gcs_block_resource_x_target_own_observation_result(&own, &assertion.resource);
+		if (result != RESOURCE_X_APPLY_APPLIED)
+			return result;
 		result = RESOURCE_X_APPLY_APPLIED;
 #define gcs_block_pcm_x_monotonic_us() preassert_now_us
 #define cluster_bufmgr_pcm_wait_native_change preassert_wait_for_owner
-#define ClusterBufferAuxiliaryObservationUnowned(buffer)                                           \
-	((void)(buffer), preassert_observation_unowned)
 /* This verbatim consumer fixture sinks only the non-authoritative logger;
  * the real age/reason state machine is exercised in test_cluster_pcm_lock. */
 #define gcs_block_resource_x_requester_wait_note(context, reason) ((void)(reason))
@@ -1974,7 +1921,6 @@ preassert_consume(BufferDesc *buf, const ClusterPcmOwnSnapshot *initial)
 #undef CHECK_FOR_INTERRUPTS
 #undef gcs_block_resource_x_requester_wait_note
 #undef cluster_bufmgr_pcm_wait_native_change
-#undef ClusterBufferAuxiliaryObservationUnowned
 #undef gcs_block_pcm_x_monotonic_us
 		break;
 	}
@@ -2073,13 +2019,18 @@ UT_TEST(test_real_n_predecessor_does_not_fence_a_lost_physical_observation)
 	ClusterPcmOwnSnapshot before;
 	int image;
 
+	/* Without DROP, RETAIN SourceSettlement always preserves BUF_TYPE_PI.
+	 * A clean N+CURRENT slot coexisting with an undrained retained pair is
+	 * unreachable and must fail closed after transient I/O clears, while
+	 * N+PI retries transient I/O cleanly without fusing. */
 	for (image = 0; image < 2; image++) {
 		n_predecessor_fixture(&buf, &entry, image == 0 ? BUF_TYPE_CURRENT : BUF_TYPE_PI);
 		UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot(&buf, &before), CLUSTER_PCM_OWN_OK);
 		preassert_fuses = 0;
 		n_predecessor_header_step = 1;
-		UT_ASSERT_EQ(n_predecessor_consume(&buf, &before), RESOURCE_X_APPLY_APPLIED);
-		UT_ASSERT_EQ(preassert_fuses, 0);
+		UT_ASSERT_EQ(n_predecessor_consume(&buf, &before),
+					 image == 0 ? RESOURCE_X_APPLY_RECOVERY_BLOCKED : RESOURCE_X_APPLY_APPLIED);
+		UT_ASSERT_EQ(preassert_fuses, image == 0 ? 1 : 0);
 		n_predecessor_header_step = 0;
 		UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), 48);
 		UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(0), 48);
@@ -2275,38 +2226,6 @@ snapshot_owner_fixture(BufferDesc *buf, ClusterPcmOwnEntry *entry)
 	pg_atomic_init_u64(&entry->writer_activation_token, 23);
 	pg_atomic_init_u64(&entry->resource_x_activation_generation, 29);
 	pg_atomic_init_u32(&entry->flags, PCM_OWN_FLAG_GRANT_PENDING);
-}
-
-UT_TEST(test_aux_creation_disposition_uses_real_beb_and_excludes_retained_context)
-{
-	BufferDesc buf;
-	ClusterPcmOwnEntry entry;
-	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
-	ClusterPcmOwnSnapshot before;
-	ResourceXAssertion assertion;
-	ResourceXCallerWitness caller = { 0 };
-
-	for (unsigned mode = 0; mode < 5; mode++) {
-		snapshot_owner_fixture(&buf, &entry);
-		ClusterPcmOwnArray = &entry;
-		cluster_pcm_own_snapshot_locked(&buf, &before);
-		UnlockBufHdr(&buf, pg_atomic_read_u32(&buf.state));
-		memset(&assertion, 0, sizeof(assertion));
-		assertion.resource = buf.tag;
-		creation_fixture_unowned = mode != 0;
-		creation_fixture_change = mode == 2 || mode == 4;
-		creation_fixture_result = mode >= 3 ? RESOURCE_X_APPLY_STALE : RESOURCE_X_APPLY_APPLIED;
-		creation_fixture_calls = 0;
-		UT_ASSERT_EQ(gcs_block_resource_x_aux_creation_reobserve_coherent(
-						 &buf, &assertion, 3, 2, 31, 6, 8, 8, &caller, 0, 1, &before),
-					 mode == 0	 ? RESOURCE_X_APPLY_NOT_FOUND
-					 : mode == 1 ? RESOURCE_X_APPLY_APPLIED
-					 : mode == 3 ? RESOURCE_X_APPLY_STALE
-								 : RESOURCE_X_APPLY_DUPLICATE);
-		UT_ASSERT_EQ(creation_fixture_calls, mode == 0 ? 0 : 1);
-	}
-	creation_fixture_unowned = creation_fixture_change = false;
-	ClusterPcmOwnArray = saved;
 }
 
 UT_TEST(test_real_barrier_refusal_ignores_another_callers_pending)
@@ -2579,7 +2498,7 @@ UT_TEST(test_real_preassert_discards_completed_conversion_observation)
 	ClusterPcmOwnArray = saved;
 }
 
-UT_TEST(test_real_preassert_requalifies_late_unowned_auxiliary_retag)
+UT_TEST(test_real_preassert_rejects_late_auxiliary_retag)
 {
 	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
 	int axis;
@@ -2604,8 +2523,8 @@ UT_TEST(test_real_preassert_requalifies_late_unowned_auxiliary_retag)
 		pg_atomic_write_u32(&entry.flags, 0);
 		cluster_pcm_own_snapshot_locked(&buf, &before);
 		UnlockBufHdr(&buf, pg_atomic_read_u32(&buf.state));
-		/* B0 passed the real entry observer.  The deliberately unpinned
-		 * descriptor is reused before the header-locked candidate check. */
+		/* B0 passed the real entry observer.  The descriptor tag then
+		 * changes before the header-locked candidate check. */
 		pg_atomic_write_u64(&entry.generation, 11074);
 		pg_atomic_write_u64(&entry.reservation_token, 11087);
 		switch (axis) {
@@ -2629,11 +2548,10 @@ UT_TEST(test_real_preassert_requalifies_late_unowned_auxiliary_retag)
 		memcpy(unchanged.data, transition_page.data, BLCKSZ);
 		preassert_entry_state = RESOURCE_X_TARGET_INSTALL_STALE;
 		preassert_now_us = UINT64_C(234638955873);
-		preassert_observation_unowned = true;
 		preassert_entry_captures = preassert_entry_foreign_tag = 0;
 		preassert_fuses = preassert_failure_records = 0;
-		UT_ASSERT_EQ(preassert_consume(&buf, &before), RESOURCE_X_APPLY_NOT_FOUND);
-		UT_ASSERT_EQ(preassert_iterations, 2);
+		UT_ASSERT_EQ(preassert_consume(&buf, &before), RESOURCE_X_APPLY_STALE);
+		UT_ASSERT_EQ(preassert_iterations, 1);
 		UT_ASSERT_EQ(preassert_entry_captures, 0);
 		UT_ASSERT_EQ(preassert_entry_foreign_tag, 0);
 		UT_ASSERT_EQ(preassert_failure_records, 0);
@@ -2641,11 +2559,10 @@ UT_TEST(test_real_preassert_requalifies_late_unowned_auxiliary_retag)
 		UT_ASSERT_EQ(memcmp(&stable, &entry, sizeof(entry)), 0);
 		UT_ASSERT_EQ(memcmp(unchanged.data, transition_page.data, BLCKSZ), 0);
 	}
-	preassert_observation_unowned = false;
 	ClusterPcmOwnArray = saved;
 }
 
-UT_TEST(test_real_preassert_requalifies_late_unowned_auxiliary_readiness)
+UT_TEST(test_real_preassert_rejects_late_auxiliary_readiness)
 {
 	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
 	int reading;
@@ -2658,7 +2575,7 @@ UT_TEST(test_real_preassert_requalifies_late_unowned_auxiliary_readiness)
 
 		snapshot_owner_fixture(&buf, &entry);
 		ClusterPcmOwnArray = &entry;
-		buf.tag.forkNum = FSM_FORKNUM;
+		buf.tag.forkNum = VISIBILITYMAP_FORKNUM;
 		buf.buffer_type = BUF_TYPE_CURRENT;
 		pg_atomic_write_u64(&entry.generation, 18);
 		pg_atomic_write_u64(&entry.reservation_token, 21);
@@ -2673,17 +2590,19 @@ UT_TEST(test_real_preassert_requalifies_late_unowned_auxiliary_readiness)
 		memcpy(unchanged.data, transition_page.data, BLCKSZ);
 		preassert_entry_state = RESOURCE_X_TARGET_INSTALL_RECOVERY_BLOCKED;
 		preassert_now_us = UINT64_C(234638955873);
-		preassert_observation_unowned = true;
 		preassert_entry_captures = preassert_entry_foreign_tag = 0;
 		preassert_fuses = preassert_failure_records = 0;
-		UT_ASSERT_EQ(preassert_consume(&buf, &before), RESOURCE_X_APPLY_NOT_FOUND);
-		UT_ASSERT_EQ(preassert_iterations, 2);
-		UT_ASSERT_EQ(preassert_entry_captures, 0);
-		UT_ASSERT_EQ(preassert_failure_records, 0);
+		/* Pinned VM caller losing BM_VALID / hitting BM_IO_IN_PROGRESS keeps
+		 * a matching tag and valid generation, so it executes one coherent
+		 * capture, records first-failure evidence, and returns STALE without
+		 * fusing or mutating page bytes. */
+		UT_ASSERT_EQ(preassert_consume(&buf, &before), RESOURCE_X_APPLY_STALE);
+		UT_ASSERT_EQ(preassert_iterations, 1);
+		UT_ASSERT_EQ(preassert_entry_captures, 1);
+		UT_ASSERT_EQ(preassert_failure_records, 1);
 		UT_ASSERT_EQ(preassert_fuses, 0);
 		UT_ASSERT_EQ(memcmp(unchanged.data, transition_page.data, BLCKSZ), 0);
 	}
-	preassert_observation_unowned = false;
 	ClusterPcmOwnArray = saved;
 }
 
@@ -2766,7 +2685,7 @@ UT_TEST(test_real_capture_domain_preserves_owned_and_stable_refusals)
 		memcpy(unchanged.data, transition_page.data, BLCKSZ);
 		result = gcs_block_resource_x_target_install_capture_coherent(
 			&buf, &assertion, 3, 2, UINT64_C(842236411871794), 6, 8, 8, 10000,
-			UINT64_C(234641943560), &before, variant != 0, &state, &continuation);
+			UINT64_C(234641943560), &before, &state, &continuation);
 		UT_ASSERT_EQ(result, variant < 3 ? RESOURCE_X_APPLY_STALE : RESOURCE_X_APPLY_APPLIED);
 		UT_ASSERT_EQ(state,
 					 variant < 3 ? RESOURCE_X_TARGET_INSTALL_INVALID : preassert_entry_state);
@@ -5838,11 +5757,12 @@ UT_TEST(test_actual_delivery_arm_preserves_foreground_io_initializer)
 			/* Same real descriptor; no fabricated positive buffer lookup. */
 			UT_ASSERT_EQ(cluster_bufmgr_pcm_own_snapshot_by_tag(&buf.tag, &buffer_id, &actual),
 						 CLUSTER_PCM_OWN_STALE);
+			/* FSM pages are outside PCM ownership: never a known-new initializer. */
 			UT_ASSERT_EQ(cluster_bufmgr_pcm_own_direct_init_snapshot_by_tag_exact(
 							 &buf.tag, 0, 1, &buffer_id, &actual),
-						 CLUSTER_PCM_OWN_OK);
+						 fork == FSM_FORKNUM ? CLUSTER_PCM_OWN_STALE : CLUSTER_PCM_OWN_OK);
 			UT_ASSERT_EQ(gcs_block_resource_x_delivery_arm_exact(1, &dispatch),
-						 RESOURCE_X_APPLY_APPLIED);
+						 fork == FSM_FORKNUM ? RESOURCE_X_APPLY_STALE : RESOURCE_X_APPLY_APPLIED);
 			UT_ASSERT_EQ(route_binds, 0);
 			UT_ASSERT_EQ(cluster_pcm_own_delivery_attempt_get(buf.buf_id), UINT64_C(0));
 			UT_ASSERT_EQ(pg_atomic_read_u32(&buf.state),
@@ -5897,6 +5817,16 @@ UT_TEST(test_actual_delivery_arm_keeps_valid_target_and_existing_hold_guards)
 	for (int fork = MAIN_FORKNUM; fork <= VISIBILITYMAP_FORKNUM; fork++) {
 		delivery_route_fixture(&buf, &entry, &dispatch, (ForkNumber)fork, fork != MAIN_FORKNUM,
 							   false);
+		if (fork == FSM_FORKNUM) {
+			/* A valid FSM page is never a known-new auxiliary initializer. */
+			UT_ASSERT_EQ(gcs_block_resource_x_delivery_arm_exact(1, &dispatch),
+						 RESOURCE_X_APPLY_STALE);
+			UT_ASSERT_EQ(route_binds, 0);
+			UT_ASSERT_EQ(cluster_pcm_own_delivery_attempt_get(buf.buf_id), UINT64_C(0));
+			UT_ASSERT_EQ(cluster_pcm_own_flags_get(buf.buf_id), PCM_OWN_FLAG_GRANT_PENDING);
+			UT_ASSERT_EQ(cluster_pcm_own_reservation_token_get(buf.buf_id), UINT64_C(1));
+			continue;
+		}
 		UT_ASSERT_EQ(gcs_block_resource_x_delivery_arm_exact(1, &dispatch),
 					 RESOURCE_X_APPLY_APPLIED);
 		UT_ASSERT_EQ(route_binds, 1);
@@ -7592,53 +7522,6 @@ UT_TEST(test_real_selected_s_finish_wait_keeps_hard_refusals)
 		UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), input.revoking.generation);
 		UT_ASSERT_EQ(memcmp(before.data, transition_page.data, BLCKSZ), 0);
 		UT_ASSERT(!transition_content_held && !transition_mapping_held);
-	}
-	source_finish_pair_result = RESOURCE_X_APPLY_NOT_FOUND;
-	ClusterPcmOwnArray = saved;
-}
-
-UT_TEST(test_real_aux_selected_s_waits_for_preexisting_pins_without_own_pin)
-{
-	BufferDesc buf;
-	ClusterPcmOwnEntry entry;
-	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
-	ClusterPcmOwnHeldXRevoke input;
-	ClusterPcmOwnSnapshot finished;
-	PGIOAlignedBlock before;
-
-	for (int scenario = 0; scenario < 3; scenario++) {
-		memset(&input, 0, sizeof(input));
-		transition_fixture(&buf, &entry, &input.revoking, false);
-		buf.tag.forkNum = FSM_FORKNUM;
-		input.revoking.tag = buf.tag;
-		pg_atomic_fetch_add_u32(&buf.state, BUF_REFCOUNT_ONE); /* An older foreground pin. */
-		if (scenario == 1)
-			pg_atomic_fetch_or_u32(&buf.state, BM_IO_IN_PROGRESS);
-		if (scenario == 2)
-			pg_atomic_fetch_or_u32(&buf.state, BM_IO_ERROR | BM_IO_IN_PROGRESS);
-		memcpy(before.data, transition_page.data, BLCKSZ);
-		source_finish_pair_result = RESOURCE_X_APPLY_APPLIED;
-		source_finish_fuses = source_finish_owner_releases = source_finish_defer_calls = 0;
-		UT_ASSERT_EQ(source_finish_consume(&input, false),
-					 scenario < 2 ? RESOURCE_X_APPLY_BAD_STATE : RESOURCE_X_APPLY_RECOVERY_BLOCKED);
-		UT_ASSERT_EQ(source_finish_fuses, scenario < 2 ? 0 : 1);
-		UT_ASSERT_EQ(source_finish_defer_calls, 0);
-		UT_ASSERT_EQ(transition_pin_count, 0);
-		UT_ASSERT_EQ(BUF_STATE_GET_REFCOUNT(pg_atomic_read_u32(&buf.state)), 1);
-		UT_ASSERT_EQ(cluster_pcm_own_gen_get(0), input.revoking.generation);
-		UT_ASSERT_EQ(memcmp(before.data, transition_page.data, BLCKSZ), 0);
-		if (scenario < 2) {
-			pg_atomic_fetch_and_u32(&buf.state, ~BM_IO_IN_PROGRESS);
-			pg_atomic_fetch_sub_u32(&buf.state, BUF_REFCOUNT_ONE);
-			UT_ASSERT_EQ(cluster_bufmgr_pcm_own_finish_revoke_retain(
-							 &buf, &input.revoking, UINT64_C(0x12340), &finished, NULL, NULL),
-						 CLUSTER_PCM_OWN_OK);
-			UT_ASSERT_EQ(finished.generation, input.revoking.generation + 1);
-			UT_ASSERT_EQ(finished.pcm_state, PCM_STATE_N);
-			UT_ASSERT_EQ(transition_pin_count, 0);
-			UT_ASSERT_EQ(BUF_STATE_GET_REFCOUNT(pg_atomic_read_u32(&buf.state)), 0);
-		}
-		UT_ASSERT(!transition_mapping_held && !transition_content_held);
 	}
 	source_finish_pair_result = RESOURCE_X_APPLY_NOT_FOUND;
 	ClusterPcmOwnArray = saved;
@@ -10546,8 +10429,6 @@ UT_TEST(test_queue_contract_exposes_opaque_retained_revoke_api)
 		const BufferTag *, const ClusterPcmOwnSnapshot *, ClusterPcmOwnHeldXRevoke *);
 	typedef ClusterPcmOwnResult (*AbortHeldXRevokeFn)(ClusterPcmOwnHeldXRevoke *);
 	typedef ClusterPcmOwnResult (*TryDrainHeldXRevokeFn)(const ClusterPcmOwnHeldXRevoke *);
-	typedef ClusterPcmOwnResult (*TryDrainDropXRevokeFn)(BufferDesc *,
-														 const ClusterPcmOwnSnapshot *);
 	typedef ClusterPcmOwnResult (*FinishHeldXRevokeFn)(
 		ClusterPcmOwnHeldXRevoke *, XLogRecPtr, ClusterPcmOwnSnapshot *,
 		ClusterPcmOwnFinishRefusal *, const ResourceXSourceWalRetainedV1 *);
@@ -10574,8 +10455,6 @@ UT_TEST(test_queue_contract_exposes_opaque_retained_revoke_api)
 										   AbortHeldXRevokeFn));
 	UT_ASSERT(__builtin_types_compatible_p(
 		__typeof__(&cluster_bufmgr_pcm_own_try_drain_held_x_revoke), TryDrainHeldXRevokeFn));
-	UT_ASSERT(__builtin_types_compatible_p(
-		__typeof__(&cluster_bufmgr_pcm_own_try_drain_drop_x_revoke), TryDrainDropXRevokeFn));
 	UT_ASSERT(__builtin_types_compatible_p(
 		__typeof__(&cluster_bufmgr_pcm_own_finish_held_x_revoke_retain), FinishHeldXRevokeFn));
 	UT_ASSERT(__builtin_types_compatible_p(
@@ -10697,151 +10576,58 @@ UT_TEST(test_queue_s_source_dirty_flush_makes_progress_and_reports_exact_refusal
 	free(source);
 }
 
-UT_TEST(test_revoke_finish_mode_retains_vm_and_main_and_rejects_pinned_fsm)
+UT_TEST(test_revoke_finish_mode_retains_tracked_forks_and_rejects_fsm)
 {
 	BufferTag tag;
+	BufferDesc buf;
+	ClusterPcmOwnEntry entry;
+	ClusterPcmOwnEntry *saved = ClusterPcmOwnArray;
+	ClusterPcmOwnSnapshot expected, out_retained;
+	ClusterPcmOwnHeldXRevoke held;
+	ResourceXLocalOwnerHandle owner;
 
 	memset(&tag, 0, sizeof(tag));
+	tag.spcOid = 1663;
+	tag.dbOid = 5;
+	tag.relNumber = FirstNormalObjectId;
 	tag.forkNum = MAIN_FORKNUM;
-	UT_ASSERT_EQ(cluster_pcm_x_revoke_finish_mode(&tag, 0), CLUSTER_PCM_X_REVOKE_FINISH_RETAIN);
-	UT_ASSERT_EQ(cluster_pcm_x_revoke_finish_mode(&tag, 7), CLUSTER_PCM_X_REVOKE_FINISH_RETAIN);
+	UT_ASSERT_EQ(cluster_pcm_x_revoke_finish_mode(&tag), CLUSTER_PCM_X_REVOKE_FINISH_RETAIN);
 	tag.forkNum = INIT_FORKNUM;
-	UT_ASSERT_EQ(cluster_pcm_x_revoke_finish_mode(&tag, 3), CLUSTER_PCM_X_REVOKE_FINISH_RETAIN);
-	tag.forkNum = FSM_FORKNUM;
-	UT_ASSERT_EQ(cluster_pcm_x_revoke_finish_mode(&tag, 0), CLUSTER_PCM_X_REVOKE_FINISH_DROP);
-	UT_ASSERT_EQ(cluster_pcm_x_revoke_finish_mode(&tag, 1), CLUSTER_PCM_X_REVOKE_FINISH_BUSY);
+	UT_ASSERT_EQ(cluster_pcm_x_revoke_finish_mode(&tag), CLUSTER_PCM_X_REVOKE_FINISH_RETAIN);
 	tag.forkNum = VISIBILITYMAP_FORKNUM;
-	UT_ASSERT_EQ(cluster_pcm_x_revoke_finish_mode(&tag, 0), CLUSTER_PCM_X_REVOKE_FINISH_RETAIN);
-	UT_ASSERT_EQ(cluster_pcm_x_revoke_finish_mode(&tag, UINT32_MAX),
-				 CLUSTER_PCM_X_REVOKE_FINISH_RETAIN);
+	UT_ASSERT_EQ(cluster_pcm_x_revoke_finish_mode(&tag), CLUSTER_PCM_X_REVOKE_FINISH_RETAIN);
+#ifdef USE_PGRAC_CLUSTER
+	tag.forkNum = SPACE_FORKNUM;
+	UT_ASSERT_EQ(cluster_pcm_x_revoke_finish_mode(&tag), CLUSTER_PCM_X_REVOKE_FINISH_RETAIN);
+#endif
+	tag.forkNum = FSM_FORKNUM;
+	UT_ASSERT_EQ(cluster_pcm_x_revoke_finish_mode(&tag), CLUSTER_PCM_X_REVOKE_FINISH_INVALID);
 	tag.forkNum = InvalidForkNumber;
-	UT_ASSERT_EQ(cluster_pcm_x_revoke_finish_mode(&tag, 0), CLUSTER_PCM_X_REVOKE_FINISH_INVALID);
-	UT_ASSERT_EQ(cluster_pcm_x_revoke_finish_mode(NULL, 0), CLUSTER_PCM_X_REVOKE_FINISH_INVALID);
-}
+	UT_ASSERT_EQ(cluster_pcm_x_revoke_finish_mode(&tag), CLUSTER_PCM_X_REVOKE_FINISH_INVALID);
+	UT_ASSERT_EQ(cluster_pcm_x_revoke_finish_mode(NULL), CLUSTER_PCM_X_REVOKE_FINISH_INVALID);
 
-UT_TEST(test_aux_passive_pin_admission_closes_on_exact_revoking_fence)
-{
-	char *source;
-	const char *lookup_pin;
-	const char *lookup_pin_end;
-	const char *buffer_alloc;
-	const char *buffer_alloc_end;
-	const char *recent;
-	const char *recent_end;
-	const char *extend;
-	const char *extend_end;
-	static const char *const locked_gate_contract[]
-		= { "cluster_bufmgr_pcm_aux_pin_admission_locked(", "PinBuffer_Locked" };
-
-	/* REVOKING is the already-frozen admission fence.  It blocks only a new
-	 * passive VM/FSM pin in the active tracked domain; inactive, untracked,
-	 * non-auxiliary, and non-REVOKING shapes retain PostgreSQL pin semantics. */
-	UT_ASSERT(cluster_pcm_x_aux_pin_admission_allowed(true, true, VISIBILITYMAP_FORKNUM,
-													  PCM_OWN_FLAG_REVOKING));
-	UT_ASSERT(
-		!cluster_pcm_x_aux_pin_admission_allowed(true, true, FSM_FORKNUM, PCM_OWN_FLAG_REVOKING));
-	UT_ASSERT(cluster_pcm_x_aux_pin_admission_allowed(false, true, VISIBILITYMAP_FORKNUM,
-													  PCM_OWN_FLAG_REVOKING));
-	UT_ASSERT(cluster_pcm_x_aux_pin_admission_allowed(true, false, VISIBILITYMAP_FORKNUM,
-													  PCM_OWN_FLAG_REVOKING));
-	UT_ASSERT(
-		cluster_pcm_x_aux_pin_admission_allowed(true, true, MAIN_FORKNUM, PCM_OWN_FLAG_REVOKING));
-	UT_ASSERT(cluster_pcm_x_aux_pin_admission_allowed(true, true, VISIBILITYMAP_FORKNUM, 0));
-	UT_ASSERT(cluster_pcm_x_aux_pin_admission_allowed(true, true, VISIBILITYMAP_FORKNUM,
-													  PCM_OWN_FLAG_GRANT_PENDING));
-
-	source = read_bufmgr_source();
-	lookup_pin = strstr(source, "\nPinBufferForLookup(");
-	lookup_pin_end = lookup_pin != NULL ? strstr(lookup_pin, "\nstatic bool\nPinBuffer(") : NULL;
-	buffer_alloc = strstr(source, "\nBufferAlloc(");
-	buffer_alloc_end
-		= buffer_alloc != NULL ? strstr(buffer_alloc, "\n/*\n * InvalidateBuffer") : NULL;
-	recent = strstr(source, "\nReadRecentBuffer(");
-	recent_end = recent != NULL ? strstr(recent, "\n/*\n * ReadBuffer") : NULL;
-	extend = strstr(source, "\nstatic BlockNumber\nExtendBufferedRelSharedInternal(");
-	extend_end
-		= extend != NULL ? strstr(extend, "\nstatic BlockNumber\nExtendBufferedRelShared(") : NULL;
-	UT_ASSERT_NOT_NULL(lookup_pin);
-	UT_ASSERT_NOT_NULL(lookup_pin_end);
-	UT_ASSERT_NOT_NULL(buffer_alloc);
-	UT_ASSERT_NOT_NULL(buffer_alloc_end);
-	UT_ASSERT_NOT_NULL(recent);
-	UT_ASSERT_NOT_NULL(recent_end);
-	UT_ASSERT_NOT_NULL(extend);
-	UT_ASSERT_NOT_NULL(extend_end);
-	if (lookup_pin != NULL && lookup_pin_end != NULL) {
-		static const char *const atomic_contract[] = { "GetPrivateRefCountEntry",
-													   "LockBufHdr",
-													   "cluster_pcm_x_aux_pin_admission_allowed(",
-													   "cluster_pcm_own_flags_get",
-													   "PIN_BUFFER_LOOKUP_RETRY",
-													   "BUF_REFCOUNT_ONE",
-													   "UnlockBufHdr",
-													   "NewPrivateRefCountEntry",
-													   "ResourceOwnerRememberBuffer" };
-
-		assert_ordered_in_function(source, "\nPinBufferForLookup(", "\nstatic bool\nPinBuffer(",
-								   atomic_contract, lengthof(atomic_contract));
-	}
-	if (buffer_alloc != NULL && buffer_alloc_end != NULL) {
-		UT_ASSERT_NOT_NULL(strstr(buffer_alloc, "PinBufferForLookup("));
-		UT_ASSERT_NOT_NULL(strstr(buffer_alloc, "cluster_bufmgr_resource_x_wait_retry("));
-		UT_ASSERT_NOT_NULL(strstr(buffer_alloc, "goto retry_lookup;"));
-	}
-	if (recent != NULL && recent_end != NULL) {
-		const char *admission = strstr(recent, "cluster_pcm_x_aux_pin_admission_allowed(");
-		const char *pin = admission != NULL ? strstr(admission, "PinBuffer_Locked(bufHdr)") : NULL;
-
-		UT_ASSERT_NOT_NULL(admission);
-		UT_ASSERT_NOT_NULL(pin);
-		if (admission != NULL && pin != NULL)
-			UT_ASSERT(admission < pin && pin < recent_end);
-	}
-	if (extend != NULL && extend_end != NULL) {
-		const char *admission = strstr(extend, "PinBufferForLookup(existing_hdr, strategy)");
-		const char *legacy = strstr(extend, "PinBuffer(existing_hdr, strategy)");
-		const char *retry = strstr(extend, "goto retry_extend_collision;");
-		const char *native_wait = strstr(extend, "cluster_bufmgr_resource_x_wait_retry(");
-		const char *new_client_error
-			= strstr(extend, "cannot reuse revoking auxiliary cluster PCM image");
-
-		UT_ASSERT_NOT_NULL(admission);
-		UT_ASSERT(admission == NULL || admission < extend_end);
-		UT_ASSERT(legacy == NULL || legacy >= extend_end);
-		UT_ASSERT_NOT_NULL(retry);
-		UT_ASSERT(retry == NULL || retry < extend_end);
-		UT_ASSERT_NOT_NULL(native_wait);
-		UT_ASSERT(native_wait == NULL || native_wait < extend_end);
-		UT_ASSERT(new_client_error == NULL || new_client_error >= extend_end);
-	}
-	assert_ordered_in_function(source, "\nstatic Buffer\nGetVictimBuffer(",
-							   "\n/*\n * Limit the number of pins", locked_gate_contract,
-							   lengthof(locked_gate_contract));
-	assert_ordered_in_function(source, "\nSyncOneBuffer(", "\n/*\n *\t\tAtEOXact_Buffers",
-							   locked_gate_contract, lengthof(locked_gate_contract));
-	assert_ordered_in_function(
-		source, "\nFlushRelationBuffers(",
-		"\n/* ---------------------------------------------------------------------\n "
-		"*\t\tFlushRelationsAllBuffers",
-		locked_gate_contract, lengthof(locked_gate_contract));
-	assert_ordered_in_function(
-		source, "\nFlushRelationsAllBuffers(",
-		"\n/* ---------------------------------------------------------------------\n "
-		"*\t\tRelationCopyStorageUsingBuffer",
-		locked_gate_contract, lengthof(locked_gate_contract));
-	assert_ordered_in_function(source, "\nFlushDatabaseBuffers(", "\n/*\n * Flush a previously",
-							   locked_gate_contract, lengthof(locked_gate_contract));
-	assert_ordered_in_function(source, "\ncluster_bufmgr_flush_and_release_x_for_leave(",
-							   "\n#endif", locked_gate_contract, lengthof(locked_gate_contract));
-	assert_ordered_in_function(source, "\ncluster_bufmgr_lock_resident_for_stamp(",
-							   "\nvoid\ncluster_bufmgr_unlock_resident_stamp(",
-							   (const char *const[]){ "PinBufferForLookup(" }, 1);
-	assert_ordered_in_function(
-		source, "\ncluster_bufmgr_lock_resident_for_exact_itl_stamp(",
-		"\n/* ========================================================================\n"
-		" * PGRAC MODIFICATIONS by SqlRush — spec-6.12a",
-		(const char *const[]){ "PinBufferForLookup(" }, 1);
-	free(source);
+	/* Every retained-revoke buffer-manager entrance must explicitly refuse
+	 * FSM_FORKNUM with CLUSTER_PCM_OWN_INVALID in both assert and release builds. */
+	transition_fixture(&buf, &entry, &expected, false);
+	buf.tag.forkNum = FSM_FORKNUM;
+	expected.tag = buf.tag;
+	expected.pcm_state = (uint8)PCM_STATE_X;
+	expected.flags = 0;
+	memset(&held, 0, sizeof(held));
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_begin_x_revoke_held_by_tag(&buf.tag, &expected, &held),
+				 CLUSTER_PCM_OWN_INVALID);
+	memset(&owner, 0, sizeof(owner));
+	owner.ref.assertion.resource = buf.tag;
+	owner.buffer_ownership_generation = expected.generation;
+	owner.reservation_token = expected.reservation_token;
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_adopt_held_x_revoke(0, &owner, &held),
+				 CLUSTER_PCM_OWN_INVALID);
+	expected.flags = PCM_OWN_FLAG_REVOKING;
+	UT_ASSERT_EQ(cluster_bufmgr_pcm_own_finish_revoke_retain(&buf, &expected, UINT64_C(0x12340),
+															 &out_retained, NULL, NULL),
+				 CLUSTER_PCM_OWN_INVALID);
+	UT_ASSERT_EQ(transition_pin_count, 0);
+	ClusterPcmOwnArray = saved;
 }
 
 UT_TEST(test_pcm_tracking_excludes_only_fsm_for_user_and_shared_catalog_relations)
@@ -10885,6 +10671,7 @@ UT_TEST(test_pcm_tracking_uses_one_tag_gate_for_acquire_direct_init_and_eviction
 	const char *victim_end;
 	const char *direct_init;
 	const char *direct_init_end;
+	const char *fsm_refusal;
 	const char *direct_gate;
 	const char *arm;
 	const char *consume;
@@ -10915,13 +10702,15 @@ UT_TEST(test_pcm_tracking_uses_one_tag_gate_for_acquire_direct_init_and_eviction
 	if (victim != NULL && victim_end != NULL)
 		assert_source_range_contains(victim, victim_end, "cluster_pcm_x_buffer_tag_tracked");
 
-	/* The dedicated VM/FSM initialization wrapper retains provenance.  Its
-	 * common tag gate decides whether PCM proof is armed: FSM falls through to
-	 * the local content lock, while VM still arms and consumes the exact proof. */
+	/* The dedicated VM initialization wrapper retains provenance.  An FSM fork
+	 * is refused before the tag gate can arm any proof; VM still arms and
+	 * consumes the exact proof before the content lock. */
 	direct_init = strstr(source, "\nLockBufferForAuxiliaryPageInit(");
 	direct_init_end = strstr(source, "\nBuffer\nLockBufferForVisibilityMapPageInit(");
 	UT_ASSERT_NOT_NULL(direct_init);
 	UT_ASSERT_NOT_NULL(direct_init_end);
+	fsm_refusal
+		= direct_init != NULL ? strstr(direct_init, "buf->tag.forkNum == FSM_FORKNUM") : NULL;
 	direct_gate
 		= direct_init != NULL ? strstr(direct_init, "cluster_bufmgr_should_pcm_track(buf)") : NULL;
 	arm = direct_init != NULL ? strstr(direct_init, "cluster_bufmgr_pcm_arm_direct_init") : NULL;
@@ -10931,13 +10720,15 @@ UT_TEST(test_pcm_tracking_uses_one_tag_gate_for_acquire_direct_init_and_eviction
 					   ? strstr(direct_init,
 								"LWLockAcquire(BufferDescriptorGetContentLock(buf), LW_EXCLUSIVE)")
 					   : NULL;
+	UT_ASSERT_NOT_NULL(fsm_refusal);
 	UT_ASSERT_NOT_NULL(direct_gate);
 	UT_ASSERT_NOT_NULL(arm);
 	UT_ASSERT_NOT_NULL(consume);
 	UT_ASSERT_NOT_NULL(content_lock);
-	if (direct_gate != NULL && arm != NULL && consume != NULL && content_lock != NULL)
-		UT_ASSERT(direct_gate < arm && arm < consume && consume < content_lock
-				  && content_lock < direct_init_end);
+	if (fsm_refusal != NULL && direct_gate != NULL && arm != NULL && consume != NULL
+		&& content_lock != NULL)
+		UT_ASSERT(fsm_refusal < direct_gate && direct_gate < arm && arm < consume
+				  && consume < content_lock && content_lock < direct_init_end);
 
 	free(source);
 }
@@ -10989,24 +10780,8 @@ UT_TEST(test_queue_revoke_retains_main_but_drops_unpinned_vm_fsm)
 			"cluster_pcm_own_snapshot_post_state_locked(buf, buf_state, out_retained)",
 			"LWLockRelease(content_lock)",
 			"cluster_bufmgr_unpin_for_gcs" };
-	static const char *const drop_contract[] = { "BufMappingPartitionLock",
-												 "LWLockAcquire(partition_lock, LW_EXCLUSIVE)",
-												 "BufTableLookup",
-												 "LockBufHdr",
-												 "BUF_STATE_GET_REFCOUNT",
-												 "CLUSTER_PCM_X_REVOKE_FINISH_BUSY",
-												 "CLUSTER_PCM_OWN_FINISH_REFUSAL_VM_FSM_PINNED",
-												 "cluster_pcm_own_flags_get",
-												 "BM_IO_IN_PROGRESS",
-												 "CLUSTER_PCM_OWN_FINISH_REFUSAL_IO_IN_PROGRESS",
-												 "CLUSTER_PCM_OWN_FINISH_REFUSAL_LIVE_FLAGS",
-												 "PageGetLSN",
-												 "cluster_pcm_own_revoke_commit_exact",
-												 "buf->pcm_state = (uint8)PCM_STATE_N",
-												 "cluster_pcm_own_snapshot_locked",
-												 "InvalidateBufferCommitTailLocked" };
 	static const char *const held_begin_contract[]
-		= { "cluster_pcm_x_revoke_finish_mode(tag, 0)",
+		= { "cluster_pcm_x_revoke_finish_mode(tag)",
 			"LWLockAcquire(partition_lock, LW_SHARED)",
 			"BufTableLookup",
 			"LockBufHdr",
@@ -11044,7 +10819,7 @@ UT_TEST(test_queue_revoke_retains_main_but_drops_unpinned_vm_fsm)
 	const char *abort_s;
 	const char *begin_x;
 	const char *abort_x;
-	const char *drop_helper;
+	const char *wal_retained;
 	const char *held_drain;
 	const char *held_drain_end;
 	const char *finish;
@@ -11060,10 +10835,6 @@ UT_TEST(test_queue_revoke_retains_main_but_drops_unpinned_vm_fsm)
 		source, "\ncluster_bufmgr_pcm_own_finish_revoke_retain_internal(",
 		"\nClusterPcmOwnResult\ncluster_bufmgr_pcm_own_release_retained_image(", finish_contract,
 		lengthof(finish_contract));
-	assert_ordered_in_function(
-		source, "\ncluster_bufmgr_pcm_own_finish_revoke_drop_unpinned(",
-		"\nClusterPcmOwnResult\ncluster_bufmgr_pcm_own_finish_revoke_retain(", drop_contract,
-		lengthof(drop_contract));
 	assert_ordered_in_function(source, "\ncluster_bufmgr_pcm_own_begin_x_revoke_held_by_tag(",
 							   "\nClusterPcmOwnResult\ncluster_bufmgr_pcm_own_abort_held_x_revoke(",
 							   held_begin_contract, lengthof(held_begin_contract));
@@ -11079,19 +10850,18 @@ UT_TEST(test_queue_revoke_retains_main_but_drops_unpinned_vm_fsm)
 		source, "\ncluster_bufmgr_pcm_own_finish_held_x_revoke_retain(",
 		"\nClusterPcmOwnResult\ncluster_bufmgr_pcm_own_abandon_held_x_revoke_after_fail_closed(",
 		held_finish_contract, lengthof(held_finish_contract));
-	assert_ordered_in_function(
-		source, "\ncluster_bufmgr_pcm_own_abandon_held_x_revoke_after_fail_closed(",
-		"\nstatic ClusterPcmOwnResult\ncluster_bufmgr_pcm_own_finish_revoke_drop_unpinned(",
-		held_abandon_contract, lengthof(held_abandon_contract));
+	assert_ordered_in_function(source,
+							   "\ncluster_bufmgr_pcm_own_abandon_held_x_revoke_after_fail_closed(",
+							   "\nstatic bool\ncluster_bufmgr_revoke_wal_retained_locked(",
+							   held_abandon_contract, lengthof(held_abandon_contract));
 
-	/* Main/init passive PG pins are not PCM holders, so their retained commit
-	 * must not recreate the S3 pin ring.  VM/FSM take the separate exact-drop
-	 * arm above, where a foreign pin returns BUSY before any ownership commit. */
+	/* Passive PG pins are not PCM holders, so retained commit accepts passive
+	 * pins across all tracked forks without unmapping or dropping descriptors. */
 	begin_s = strstr(source, "\ncluster_bufmgr_pcm_own_begin_s_revoke(");
 	abort_s = strstr(source, "\ncluster_bufmgr_pcm_own_abort_s_revoke(");
 	begin_x = strstr(source, "\ncluster_bufmgr_pcm_own_begin_x_revoke(");
 	abort_x = strstr(source, "\ncluster_bufmgr_pcm_own_abort_x_revoke(");
-	drop_helper = strstr(source, "\ncluster_bufmgr_pcm_own_finish_revoke_drop_unpinned(");
+	wal_retained = strstr(source, "\ncluster_bufmgr_revoke_wal_retained_locked(");
 	finish = strstr(source, "\ncluster_bufmgr_pcm_own_finish_revoke_retain_internal(");
 	finish_end = strstr(source, "\ncluster_bufmgr_pcm_own_release_retained_image(");
 	held_drain = strstr(source, "\ncluster_bufmgr_pcm_own_try_drain_held_x_revoke(");
@@ -11104,7 +10874,7 @@ UT_TEST(test_queue_revoke_retains_main_but_drops_unpinned_vm_fsm)
 	UT_ASSERT_NOT_NULL(abort_s);
 	UT_ASSERT_NOT_NULL(begin_x);
 	UT_ASSERT_NOT_NULL(abort_x);
-	UT_ASSERT_NOT_NULL(drop_helper);
+	UT_ASSERT_NOT_NULL(wal_retained);
 	UT_ASSERT_NOT_NULL(finish);
 	UT_ASSERT_NOT_NULL(finish_end);
 	UT_ASSERT_NOT_NULL(held_drain);
@@ -11130,8 +10900,7 @@ UT_TEST(test_queue_revoke_retains_main_but_drops_unpinned_vm_fsm)
 	assert_source_range_contains(begin_s, abort_s, "cluster_bufmgr_pcm_current_image_locked");
 	assert_source_range_contains(abort_s, begin_x, "cluster_bufmgr_pcm_current_image_locked");
 	assert_source_range_contains(begin_x, abort_x, "cluster_bufmgr_pcm_current_image_locked");
-	assert_source_range_contains(abort_x, drop_helper, "cluster_bufmgr_pcm_current_image_locked");
-	assert_source_range_contains(drop_helper, finish, "cluster_bufmgr_pcm_current_image_locked");
+	assert_source_range_contains(abort_x, wal_retained, "cluster_bufmgr_pcm_current_image_locked");
 	assert_source_range_contains(finish, finish_end, "cluster_bufmgr_pcm_current_image_locked");
 	if (begin_s != NULL && begin_x != NULL)
 		UT_ASSERT(strstr(begin_s, "BUF_STATE_GET_REFCOUNT") == NULL
@@ -11141,18 +10910,13 @@ UT_TEST(test_queue_revoke_retains_main_but_drops_unpinned_vm_fsm)
 				  || strstr(begin_x, "BUF_STATE_GET_REFCOUNT") >= abort_x);
 	if (finish != NULL && finish_end != NULL) {
 		const char *refcount = strstr(finish, "BUF_STATE_GET_REFCOUNT");
-		const char *auxiliary_retry
-			= strstr(finish, "if (finish_mode == CLUSTER_PCM_X_REVOKE_FINISH_DROP) {");
 		const char *drop = strstr(finish, "InvalidateBuffer");
 		const char *legacy_pi = strstr(finish, "cluster_bufmgr_convert_to_pi_locked");
 		const char *mapping = strstr(finish, "partition_lock");
 		const char *conditional
 			= strstr(finish, "LWLockConditionalAcquire(content_lock, LW_EXCLUSIVE)");
 
-		/* Only the auxiliary retry needs zero pins; retained MAIN still
-		 * accepts passive pins, as exercised by the real finish tests. */
-		UT_ASSERT(auxiliary_retry != NULL && refcount != NULL && auxiliary_retry < refcount
-				  && refcount < finish_end);
+		UT_ASSERT(refcount == NULL || refcount >= finish_end);
 		UT_ASSERT(drop == NULL || drop >= finish_end);
 		UT_ASSERT(legacy_pi == NULL || legacy_pi >= finish_end);
 		UT_ASSERT_NOT_NULL(mapping);
@@ -11533,7 +11297,8 @@ UT_TEST(test_queue_passive_pinned_s_release_serializes_bytes_and_ownership)
 			"LWLockAcquire(partition_lock, LW_SHARED)",
 			"BufTableLookup",
 			"LockBufHdr",
-			"cluster_pcm_x_revoke_finish_mode(tag, shared_refcount)",
+			"cluster_pcm_x_revoke_finish_mode(tag)",
+			"result = CLUSTER_PCM_OWN_INVALID",
 			"cluster_bufmgr_pin_for_gcs_locked",
 			"LWLockRelease(partition_lock)",
 			"LWLockConditionalAcquire(content_lock, LW_EXCLUSIVE)",
@@ -13508,7 +13273,7 @@ UT_TEST(test_native_relation_layout_stays_with_the_prepared_buffer)
 int
 main(void)
 {
-	UT_PLAN(249);
+	UT_PLAN(246);
 	UT_RUN(native_gp_refund_wakes_on_publication);
 	UT_RUN(test_space_s_source_distinguishes_empty_and_partial_wal);
 	UT_RUN(test_native_relation_layout_stays_with_the_prepared_buffer);
@@ -13534,14 +13299,13 @@ main(void)
 	UT_RUN(test_gcs_drop_final_gate_preserves_new_dirty_and_pi);
 	UT_RUN(test_gcs_drop_mapping_gap_and_no_wire_keep_dirty);
 	UT_RUN(test_gcs_legacy_drop_profile_unchanged);
-	UT_RUN(test_aux_creation_disposition_uses_real_beb_and_excludes_retained_context);
 	UT_RUN(test_real_barrier_refusal_ignores_another_callers_pending);
 	UT_RUN(test_real_barrier_refusal_abort_then_successor_is_not_own_residue);
 	UT_RUN(test_real_barrier_refusal_rejects_own_lock_and_ledger);
 	UT_RUN(test_real_barrier_refusal_preserves_identity_failures);
 	UT_RUN(test_real_preassert_discards_completed_conversion_observation);
-	UT_RUN(test_real_preassert_requalifies_late_unowned_auxiliary_retag);
-	UT_RUN(test_real_preassert_requalifies_late_unowned_auxiliary_readiness);
+	UT_RUN(test_real_preassert_rejects_late_auxiliary_retag);
+	UT_RUN(test_real_preassert_rejects_late_auxiliary_readiness);
 	UT_RUN(test_real_capture_domain_preserves_owned_and_stable_refusals);
 	UT_RUN(test_real_pending_recapture_keeps_original_observation);
 	UT_RUN(test_real_pending_observation_rechecks_successor_and_preserves_refusals);
@@ -13590,7 +13354,6 @@ main(void)
 	UT_RUN(test_real_source_pin_is_continuous_across_busy_and_owner_adoption);
 	UT_RUN(test_real_source_tick_observation_gap_keeps_same_pin_until_completion);
 	UT_RUN(test_real_selected_s_finish_wait_keeps_hard_refusals);
-	UT_RUN(test_real_aux_selected_s_waits_for_preexisting_pins_without_own_pin);
 	UT_RUN(test_real_source_finish_publishes_only_after_busy_clears_and_preserves_flush_error);
 	UT_RUN(test_real_source_copy_returns_post_replacement_image_type);
 	UT_RUN(test_snapshot_classifiers_use_the_captured_physical_inputs);
@@ -13648,8 +13411,7 @@ main(void)
 	UT_RUN(test_queue_contract_exposes_opaque_retained_revoke_api);
 	UT_RUN(test_queue_n_source_refresh_is_exact_and_publishes_only_complete_image);
 	UT_RUN(test_queue_s_source_dirty_flush_makes_progress_and_reports_exact_refusal);
-	UT_RUN(test_revoke_finish_mode_retains_vm_and_main_and_rejects_pinned_fsm);
-	UT_RUN(test_aux_passive_pin_admission_closes_on_exact_revoking_fence);
+	UT_RUN(test_revoke_finish_mode_retains_tracked_forks_and_rejects_fsm);
 	UT_RUN(test_pcm_tracking_excludes_only_fsm_for_user_and_shared_catalog_relations);
 	UT_RUN(test_pcm_tracking_uses_one_tag_gate_for_acquire_direct_init_and_eviction);
 	UT_RUN(test_queue_revoke_retains_main_but_drops_unpinned_vm_fsm);

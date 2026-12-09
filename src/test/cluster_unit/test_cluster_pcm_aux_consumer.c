@@ -38,6 +38,7 @@ UT_DEFINE_GLOBALS();
 int cluster_node_id = 0;
 int NBuffers = 1;
 int NLocBuffer = 0;
+bool cluster_shared_catalog = false;
 
 /* These consumer cases run with observation off, not a trace collector. */
 void
@@ -111,13 +112,6 @@ static ResourceXWriterUseContext fixture_ledger_context;
 sigjmp_buf *PG_exception_stack;
 ErrorContextCallback *error_context_stack;
 
-typedef struct ClusterBufmgrPcmAuxPinHandoff {
-	BufferTag tag;
-	Buffer buffer;
-	int32 released_refs;
-	bool active;
-} ClusterBufmgrPcmAuxPinHandoff;
-
 void
 ExceptionalCondition(const char *condition pg_attribute_unused(),
 					 const char *file pg_attribute_unused(), int line pg_attribute_unused())
@@ -169,27 +163,6 @@ fixture_reserve(int id, uint64 generation, uint32 flags, uint64 *token)
 	return CLUSTER_PCM_OWN_OK;
 }
 
-static bool
-fixture_pin_begin(BufferDesc *buf, const BufferTag *tag, ClusterBufmgrPcmAuxPinHandoff *handoff)
-{
-	UT_ASSERT(buf == &fixture_buf);
-	UT_ASSERT(BufferTagsEqual(tag, &fixture_state.tag));
-	UT_ASSERT_EQ(fixture_state.private_refcount, 1);
-	handoff->active = true;
-	fixture_state.private_refcount = 0;
-	return true;
-}
-
-static bool
-fixture_pin_finish(BufferDesc *buf, ClusterBufmgrPcmAuxPinHandoff *handoff)
-{
-	UT_ASSERT(buf == &fixture_buf);
-	UT_ASSERT(handoff->active);
-	handoff->active = false;
-	fixture_state.private_refcount = 1;
-	return true;
-}
-
 static ResourceXWriterPath
 fixture_writer_path(uint64 *generation)
 {
@@ -199,15 +172,11 @@ fixture_writer_path(uint64 *generation)
 
 static ResourceXApplyResult
 fixture_acquire(BufferDesc *buf, const BufferTag *tag, uint64 r4_generation, uint64 generation,
-				uint64 token, bool *creation_reobserve, ResourceXAcquisitionRef *ref)
+				uint64 token, ResourceXAcquisitionRef *ref)
 {
-	bool drops_pin = tag->forkNum == FSM_FORKNUM;
-
-	UT_ASSERT((creation_reobserve != NULL) == drops_pin);
-	if (creation_reobserve != NULL)
-		*creation_reobserve = false;
 	UT_ASSERT(buf == &fixture_buf);
-	UT_ASSERT_EQ(fixture_state.private_refcount, drops_pin ? 0 : 1);
+	UT_ASSERT(tag->forkNum != FSM_FORKNUM);
+	UT_ASSERT_EQ(fixture_state.private_refcount, 1);
 	UT_ASSERT_EQ(r4_generation, 6);
 	UT_ASSERT_EQ(generation, 11);
 	UT_ASSERT_EQ(token, 5);
@@ -225,8 +194,6 @@ fixture_acquire(BufferDesc *buf, const BufferTag *tag, uint64 r4_generation, uin
 	if (fixture_remote)
 		fixture_payload = UINT64CONST(0x123456789abcdef0);
 	if (fixture_creation_retired) {
-		if (creation_reobserve != NULL)
-			*creation_reobserve = true;
 		fixture_state.generation = 13;
 		fixture_state.reservation_token = 6;
 		fixture_state.buffer_type = (uint8)BUF_TYPE_CURRENT;
@@ -437,13 +404,8 @@ fixture_abort(void)
 #define PageIsNew(page) (fixture_state.page_is_new)
 #define BufHdrGetBlock(buf) ((Block)NULL)
 #define cluster_pcm_own_reservation_begin_exact fixture_reserve
-#define cluster_bufmgr_pcm_aux_pin_handoff_begin fixture_pin_begin
-#define cluster_bufmgr_pcm_aux_pin_handoff_finish_exact fixture_pin_finish
 #define cluster_resource_x_writer_path_snapshot fixture_writer_path
 #define cluster_gcs_resource_x_target_direct_init_acquire_exact fixture_acquire
-#define ClusterBufferDirectInitObservationUnowned(buffer)                                          \
-	((buffer) == 1 && fixture_state.private_refcount == 0 && !fixture_content_held                 \
-	 && fixture_track == 0)
 #define cluster_pcm_lock_resource_x_gate_snapshot fixture_gate
 #define cluster_gcs_resource_x_target_context_recheck_exact fixture_context
 #define cluster_gcs_resource_x_target_context_recheck_result_exact fixture_context_result
@@ -582,8 +544,6 @@ fixture_writer_acquire(BufferDesc *buf, const BufferTag *tag, uint64 generation,
 }
 
 #define cluster_gcs_resource_x_target_acquire_until_exact fixture_writer_acquire
-#define cluster_gcs_resource_x_target_acquire_reobserve_exact(...)                                 \
-	(fixture_failure(), RESOURCE_X_APPLY_INVALID)
 #undef CHECK_FOR_INTERRUPTS
 #define CHECK_FOR_INTERRUPTS() fixture_failure()
 #include "test_cluster_pcm_writer_prepare.inc"
@@ -596,8 +556,8 @@ fixture_reset(ClusterPcmDirectInitKind kind, bool remote)
 	fixture_state.tag.spcOid = 1663;
 	fixture_state.tag.dbOid = 5;
 	fixture_state.tag.relNumber = 16386;
-	fixture_state.tag.forkNum
-		= kind == CLUSTER_PCM_DIRECT_INIT_VM ? VISIBILITYMAP_FORKNUM : FSM_FORKNUM;
+	UT_ASSERT_EQ(kind, CLUSTER_PCM_DIRECT_INIT_VM);
+	fixture_state.tag.forkNum = VISIBILITYMAP_FORKNUM;
 	fixture_buf.tag = fixture_state.tag;
 	fixture_state.generation = 11;
 	fixture_state.reservation_token = 4;
@@ -853,7 +813,7 @@ UT_TEST(test_vm_stale_gate_rejects_invalid_mapping_or_proof)
 			proof.armed = false;
 			break;
 		case 6:
-			proof.kind = CLUSTER_PCM_DIRECT_INIT_FSM;
+			proof.kind = CLUSTER_PCM_DIRECT_INIT_INVALID;
 			break;
 		case 7:
 			fixture_state.buf_state |= BM_IO_ERROR;
@@ -880,43 +840,45 @@ UT_TEST(test_vm_stale_gate_rejects_invalid_mapping_or_proof)
 
 UT_TEST(test_unproven_not_found_keeps_original_creation_cleanup)
 {
-	for (int kind = CLUSTER_PCM_DIRECT_INIT_VM; kind <= CLUSTER_PCM_DIRECT_INIT_FSM; kind++) {
-		fixture_reset((ClusterPcmDirectInitKind)kind, true);
-		fixture_unproven_not_found = true;
-		if (sigsetjmp(fixture_error, 0) == 0) {
-			(void)LockBufferForAuxiliaryPageInit(1, (ClusterPcmDirectInitKind)kind);
-			UT_ASSERT(!"ordinary NOT_FOUND bypassed cleanup of a live creation reservation");
-		}
-		UT_ASSERT_EQ(fixture_aborts, 1);
-		UT_ASSERT_EQ(fixture_state.generation, 11);
-		UT_ASSERT_EQ(fixture_state.reservation_token, 5);
-		UT_ASSERT_EQ(fixture_state.flags, PCM_OWN_FLAG_GRANT_PENDING);
-		UT_ASSERT_EQ(fixture_ordinary, 0);
-		UT_ASSERT_EQ(fixture_track, 0);
-		UT_ASSERT_EQ(fixture_activate, 0);
-		UT_ASSERT_EQ(fixture_post_t3_snapshots, 0);
-		UT_ASSERT(!fixture_content_held);
+	fixture_reset(CLUSTER_PCM_DIRECT_INIT_VM, true);
+	fixture_unproven_not_found = true;
+	if (sigsetjmp(fixture_error, 0) == 0) {
+		(void)LockBufferForAuxiliaryPageInit(1, CLUSTER_PCM_DIRECT_INIT_VM);
+		UT_ASSERT(!"ordinary NOT_FOUND bypassed cleanup of a live creation reservation");
 	}
-}
-
-UT_TEST(test_retired_aux_creator_returns_original_reader_without_abort_or_old_access)
-{
-	fixture_reset(CLUSTER_PCM_DIRECT_INIT_FSM, true);
-	fixture_creation_retired = true;
-	if (sigsetjmp(fixture_error, 0) != 0) {
-		UT_ASSERT(!"retired creation tried to abort its consumed token or reported an error");
-		return;
-	}
-	UT_ASSERT_EQ(LockBufferForAuxiliaryPageInit(1, CLUSTER_PCM_DIRECT_INIT_FSM), InvalidBuffer);
-	UT_ASSERT_EQ(fixture_post_t3_snapshots, 0);
+	UT_ASSERT_EQ(fixture_aborts, 1);
+	UT_ASSERT_EQ(fixture_state.generation, 11);
+	UT_ASSERT_EQ(fixture_state.reservation_token, 5);
+	UT_ASSERT_EQ(fixture_state.flags, PCM_OWN_FLAG_GRANT_PENDING);
 	UT_ASSERT_EQ(fixture_ordinary, 0);
 	UT_ASSERT_EQ(fixture_track, 0);
 	UT_ASSERT_EQ(fixture_activate, 0);
-	UT_ASSERT_EQ(fixture_fuse, 0);
-	UT_ASSERT_EQ(fixture_acquires, 1);
-	UT_ASSERT_EQ(fixture_state.private_refcount, 0);
+	UT_ASSERT_EQ(fixture_post_t3_snapshots, 0);
 	UT_ASSERT(!fixture_content_held);
-	UT_ASSERT_EQ(fixture_payload, UINT64CONST(0x123456789abcdef0));
+}
+
+/* FSM pages are outside PCM ownership.  A misrouted FSM descriptor is refused
+ * by a runtime guard (not an Assert) before any proof arm, reservation,
+ * Resource-X round, or content lock, and the caller's pin is untouched. */
+UT_TEST(test_aux_page_init_refuses_fsm_fork_before_any_proof)
+{
+	fixture_reset(CLUSTER_PCM_DIRECT_INIT_VM, true);
+	fixture_state.tag.forkNum = FSM_FORKNUM;
+	fixture_buf.tag = fixture_state.tag;
+	fixture_report_site = fixture_report_operation = NULL;
+	fixture_report_result = CLUSTER_PCM_OWN_OK;
+	if (sigsetjmp(fixture_error, 0) == 0) {
+		(void)LockBufferForAuxiliaryPageInit(1, CLUSTER_PCM_DIRECT_INIT_VM);
+		UT_ASSERT(!"FSM fork entered auxiliary direct-init");
+	}
+	UT_ASSERT_STR_EQ(fixture_report_site, "cluster_bufmgr_pcm_direct_init_report_failure");
+	UT_ASSERT_STR_EQ(fixture_report_operation, "auxiliary direct-init fork/kind");
+	UT_ASSERT_EQ(fixture_report_result, CLUSTER_PCM_OWN_INVALID);
+	UT_ASSERT_EQ(fixture_reservations + fixture_acquires + fixture_ordinary, 0);
+	UT_ASSERT_EQ(fixture_track + fixture_activate + fixture_aborts + fixture_fuse, 0);
+	UT_ASSERT_EQ(fixture_post_t3_snapshots, 0);
+	UT_ASSERT_EQ(fixture_state.private_refcount, 1);
+	UT_ASSERT(!fixture_content_held);
 }
 
 UT_TEST(test_vm_retains_pin_on_retired_creation_without_a_drop_handoff)
@@ -936,23 +898,21 @@ UT_TEST(test_vm_retains_pin_on_retired_creation_without_a_drop_handoff)
 
 UT_TEST(test_initialized_remote_aux_uses_ordinary_upper_consumer)
 {
-	for (int kind = CLUSTER_PCM_DIRECT_INIT_VM; kind <= CLUSTER_PCM_DIRECT_INIT_FSM; kind++) {
-		fixture_reset((ClusterPcmDirectInitKind)kind, true);
-		if (sigsetjmp(fixture_error, 0) != 0) {
-			UT_ASSERT(!"initialized remote image rejected by upper consumer");
-			continue;
-		}
-		UT_ASSERT_EQ(LockBufferForAuxiliaryPageInit(1, (ClusterPcmDirectInitKind)kind), 1);
-		UT_ASSERT_EQ(fixture_ordinary, 1);
-		UT_ASSERT_EQ(fixture_track, 0);
-		UT_ASSERT_EQ(fixture_activate, 0);
-		UT_ASSERT_EQ(fixture_fuse, 0);
-		UT_ASSERT_EQ(fixture_acquires, 1);
-		UT_ASSERT_EQ(fixture_reservations, 1);
-		UT_ASSERT_EQ(fixture_state.private_refcount, 1);
-		UT_ASSERT(fixture_content_held);
-		UT_ASSERT_EQ(fixture_payload, UINT64CONST(0x123456789abcdef0));
+	fixture_reset(CLUSTER_PCM_DIRECT_INIT_VM, true);
+	if (sigsetjmp(fixture_error, 0) != 0) {
+		UT_ASSERT(!"initialized remote image rejected by upper consumer");
+		return;
 	}
+	UT_ASSERT_EQ(LockBufferForAuxiliaryPageInit(1, CLUSTER_PCM_DIRECT_INIT_VM), 1);
+	UT_ASSERT_EQ(fixture_ordinary, 1);
+	UT_ASSERT_EQ(fixture_track, 0);
+	UT_ASSERT_EQ(fixture_activate, 0);
+	UT_ASSERT_EQ(fixture_fuse, 0);
+	UT_ASSERT_EQ(fixture_acquires, 1);
+	UT_ASSERT_EQ(fixture_reservations, 1);
+	UT_ASSERT_EQ(fixture_state.private_refcount, 1);
+	UT_ASSERT(fixture_content_held);
+	UT_ASSERT_EQ(fixture_payload, UINT64CONST(0x123456789abcdef0));
 }
 
 UT_TEST(test_known_new_aux_keeps_initialization_proof)
@@ -1478,7 +1438,7 @@ main(void)
 	UT_RUN(test_vm_peer_formats_between_arm_and_gate);
 	UT_RUN(test_vm_stale_gate_rejects_invalid_mapping_or_proof);
 	UT_RUN(test_unproven_not_found_keeps_original_creation_cleanup);
-	UT_RUN(test_retired_aux_creator_returns_original_reader_without_abort_or_old_access);
+	UT_RUN(test_aux_page_init_refuses_fsm_fork_before_any_proof);
 	UT_RUN(test_vm_retains_pin_on_retired_creation_without_a_drop_handoff);
 	UT_RUN(test_initialized_remote_aux_uses_ordinary_upper_consumer);
 	UT_RUN(test_known_new_aux_keeps_initialization_proof);

@@ -40,8 +40,7 @@ static ResourceXApplyResult
 gcs_block_resource_x_target_acquire_internal_trace_impl(BufferDesc *buf, const BufferTag *tag,
 														uint64 r4, uint64 native, uint64 token,
 														bool join, uint64 *deadline,
-														ResourceXAuxiliaryAcquireContext *aux,
-														bool *creation, bool *pass_deferred,
+														bool *pass_deferred,
 														ResourceXAcquisitionRef *ref)
 {
 	(void)buf;
@@ -51,19 +50,12 @@ gcs_block_resource_x_target_acquire_internal_trace_impl(BufferDesc *buf, const B
 	(void)token;
 	(void)join;
 	(void)deadline;
-	(void)aux;
-	(void)creation;
 	(void)pass_deferred;
 	(void)ref;
 	wc_legacy++;
 	/* Preserve the original driver's input rejection at this leaf. */
 	if (deadline != NULL && *deadline == UINT64_MAX)
 		return RESOURCE_X_APPLY_INVALID;
-	if (aux != NULL) {
-		UT_ASSERT(aux->active && !aux->reobserve);
-		UT_ASSERT(BufferTagsEqual(tag, &aux->resource));
-		UT_ASSERT(deadline == &aux->absolute_deadline_us);
-	}
 	return RESOURCE_X_APPLY_RECOVERY_BLOCKED;
 }
 #define gcs_block_resource_x_gate_session_snapshot_result wc_session
@@ -357,7 +349,7 @@ UT_TEST(test_cached_X_session_gap_yields_to_ordinary_admission)
 	XD_REQUIRE(wc_start(&f));
 	wc_unavailable = 1;
 	UT_ASSERT_EQ(gcs_block_resource_x_acquire_cached_x_ref_exact(&request_buf, &request_base.tag,
-																 77, &deadline, false, &ref),
+																 77, &deadline, &ref),
 				 RESOURCE_X_APPLY_NOT_FOUND);
 	UT_ASSERT_EQ(wc_unavailable, 0);
 	UT_ASSERT_EQ(wc_pauses, 0);
@@ -376,8 +368,7 @@ UT_TEST(test_cached_X_does_not_replace_non_X_or_known_new_owners)
 			request_buf.pcm_state = PCM_STATE_N;
 		UT_ASSERT_EQ(gcs_block_resource_x_target_acquire_internal(
 						 &request_buf, &request_base.tag, 77, n ? request_base.generation : 0,
-						 n ? prepared_episode.reservation_token : 0, false, &deadline, NULL, NULL,
-						 NULL, &ref),
+						 n ? prepared_episode.reservation_token : 0, false, &deadline, NULL, &ref),
 					 RESOURCE_X_APPLY_RECOVERY_BLOCKED);
 		UT_ASSERT_EQ(wc_legacy, 1);
 		UT_ASSERT_EQ(request_shared.rings[1].count, 1);
@@ -389,44 +380,12 @@ UT_TEST(test_cached_X_public_deadline_guard_precedes_cached_success)
 		EvidenceFixture f;
 		ResourceXAcquisitionRef ref = { 0 };
 		uint64 deadline = UINT64_MAX;
-		ResourceXAuxiliaryAcquireContext aux = { 0 };
-		BufferTag old;
 		XD_REQUIRE(wc_start(&f));
 		cluster_xnode_profile_enabled = trace;
 		UT_ASSERT_EQ(cluster_gcs_resource_x_target_acquire_until_exact(
 						 &request_buf, &request_base.tag, 77, &deadline, NULL, &ref),
 					 RESOURCE_X_APPLY_INVALID);
-		old = request_base.tag;
-		old.forkNum = VISIBILITYMAP_FORKNUM;
-		aux.active = true;
-		aux.resource = old;
-		aux.r4_record_generation = 77;
-		aux.absolute_deadline_us = UINT64_MAX;
-		UT_ASSERT_EQ(cluster_gcs_resource_x_target_acquire_reobserve_exact(&request_buf, &old, 77,
-																		   &aux, &ref),
-					 RESOURCE_X_APPLY_INVALID);
 		UT_ASSERT_EQ(wc_legacy, 0);
-		UT_ASSERT_EQ(ref.acquisition_generation, 0);
-		UT_ASSERT_EQ(request_shared.rings[1].count, 1);
-	}
-}
-UT_TEST(test_cached_X_auxiliary_retag_returns_to_original_classification_owner)
-{
-	for (int trace = 0; trace < 2; trace++) {
-		EvidenceFixture f;
-		ResourceXAcquisitionRef ref = { 0 };
-		ResourceXAuxiliaryAcquireContext aux = { 0 };
-		BufferTag old;
-		XD_REQUIRE(wc_start(&f));
-		cluster_xnode_profile_enabled = trace;
-		/* The unpinned auxiliary handle is A; this descriptor now caches X
-		 * for B. Only the original driver classifies caller-owned repin. */
-		old = request_base.tag;
-		old.forkNum = FSM_FORKNUM;
-		UT_ASSERT_EQ(cluster_gcs_resource_x_target_acquire_reobserve_exact(&request_buf, &old, 77,
-																		   &aux, &ref),
-					 RESOURCE_X_APPLY_RECOVERY_BLOCKED);
-		UT_ASSERT_EQ(wc_legacy, 1);
 		UT_ASSERT_EQ(ref.acquisition_generation, 0);
 		UT_ASSERT_EQ(request_shared.rings[1].count, 1);
 	}
@@ -686,7 +645,7 @@ UT_TEST(test_space_installer_compares_original_segment)
 int
 main(void)
 {
-	UT_PLAN(16);
+	UT_PLAN(15);
 	UT_RUN(test_completed_zero_disk_page_after_first_write);
 	UT_RUN(test_space_installer_compares_original_segment);
 	UT_RUN(test_installer_rejects_rollback_or_another_incarnation);
@@ -701,7 +660,6 @@ main(void)
 	UT_RUN(test_cached_X_session_gap_yields_to_ordinary_admission);
 	UT_RUN(test_cached_X_does_not_replace_non_X_or_known_new_owners);
 	UT_RUN(test_cached_X_public_deadline_guard_precedes_cached_success);
-	UT_RUN(test_cached_X_auxiliary_retag_returns_to_original_classification_owner);
 	UT_RUN(test_installer_closes_after_local_x_writer);
 	UT_DONE();
 	return ut_failed_count ? 1 : 0;

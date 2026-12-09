@@ -172,9 +172,7 @@ writer_join_peer(int32 node, uint32 *generation)
 #define gcs_block_resource_x_target_acquire_internal_trace_impl cell_full_driver
 #define cluster_pcm_lock_resource_x_caller_observe_exact g6_observe
 #define cluster_pcm_lock_resource_x_bootstrap_round_target_install_wait_exact g6_wait_exact
-#define gcs_block_resource_x_aux_creation_reobserve_coherent(...) unexpected_path("direct init")
 #define cluster_bufmgr_pcm_own_n_direct_init_candidate_exact(...) unexpected_path("direct init")
-#define ClusterBufferAuxiliaryObservationUnowned(...) unexpected_path("pinless auxiliary")
 #define gcs_block_resource_x_bootstrap_request_stage_exact(...)                                    \
 	unexpected_path("new bootstrap stage")
 #define gcs_block_resource_x_native_assert_stage_exact(...) unexpected_path("new assert stage")
@@ -189,9 +187,7 @@ writer_join_peer(int32 node, uint32 *generation)
 #undef cluster_content_trace_pair_event
 #undef gcs_block_resource_x_native_assert_stage_exact
 #undef gcs_block_resource_x_bootstrap_request_stage_exact
-#undef ClusterBufferAuxiliaryObservationUnowned
 #undef cluster_bufmgr_pcm_own_n_direct_init_candidate_exact
-#undef gcs_block_resource_x_aux_creation_reobserve_coherent
 #undef cluster_pcm_lock_resource_x_bootstrap_round_target_install_wait_exact
 #undef cluster_pcm_lock_resource_x_caller_observe_exact
 #undef gcs_block_resource_x_target_acquire_internal_trace_impl
@@ -256,7 +252,7 @@ g6_resume_writer(BufferDesc *buf, const BufferTag *tag, uint64 r4, uint64 *deadl
 		driver_result = adapter_result;
 		return driver_result;
 	}
-	driver_result = cell_full_driver(buf, tag, r4, 0, 0, false, deadline, NULL, NULL, NULL, ref);
+	driver_result = cell_full_driver(buf, tag, r4, 0, 0, false, deadline, NULL, ref);
 	return driver_result;
 }
 
@@ -818,7 +814,7 @@ run_driver_inflight_follow_stale(FollowStaleDriftMode mode, uint64 *deadline_out
 	{
 		res = cell_full_driver(&request_buf, &request_buf.tag, 77, direct_init ? 4 : 0,
 							   direct_init ? follow_inflight_token : 0, false, &deadline, NULL,
-							   NULL, NULL, ref_out);
+							   ref_out);
 	}
 	PG_CATCH();
 	{

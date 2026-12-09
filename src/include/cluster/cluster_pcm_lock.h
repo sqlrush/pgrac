@@ -1726,14 +1726,6 @@ typedef struct ResourceXCallerWitness {
 	PcmRxRequesterWaitReason reobserve_reason;
 } ResourceXCallerWitness;
 
-/* No authority is returned: APPLIED proves only that an unpinned VM/FSM
- * creator may discard its consumed reservation observation and relookup. */
-extern ResourceXApplyResult cluster_pcm_lock_resource_x_aux_creation_reobserve_exact(
-	const ResourceXAssertion *assertion, int32 master_node, uint64 formation, uint64 master_session,
-	uint64 r4_generation, uint32 requester_connection, uint32 master_connection,
-	const ResourceXCallerWitness *caller, uint64 pending_generation, uint64 reservation_token,
-	const struct ClusterPcmOwnSnapshot *observed);
-
 /* Caller-owned auxiliary handle requalification. This is a local observation
  * cursor, not a retained grant, a pin or a wire identity. Keep it across a
  * failed repin so descriptor replacement cannot erase caller failure history
@@ -2074,10 +2066,6 @@ cluster_pcm_lock_resource_x_source_drain_complete_exact(const ResourceXSourceDra
 extern void cluster_pcm_lock_resource_x_source_drain_content_released(void);
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_source_finish_claim_exact(
 	const ResourceXAcquisitionRef *successor, int32 owner_procno, ResourceXSourceFinishClaim *out);
-extern ResourceXApplyResult cluster_pcm_lock_resource_x_terminal_x_revoke_finish_drop_exact(
-	const ResourceXDecodedFrame *successor_block, int32 authenticated_master_node,
-	uint64 r4_record_generation, const struct ClusterPcmOwnSnapshot *revoking,
-	const struct ClusterPcmOwnSnapshot *dropped, const ResourceXLocalOwnerHandle *handle);
 extern bool cluster_pcm_lock_resource_x_bootstrap_round_direct_init_snapshot_exact(
 	const ResourceXAcquisitionRef *ref, uint64 *direct_init_ownership_generation_out,
 	uint64 *direct_init_reservation_token_out);
@@ -2118,11 +2106,6 @@ cluster_pcm_lock_resource_x_block_to_n_exact(const ResourceXDecodedFrame *block,
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_block_to_n_source_exact(
 	const ResourceXDecodedFrame *block, int32 authenticated_master_node,
 	const ResourceXDecodedFrame *blocked_status, const ResourceXDecodedFrame *image_envelope,
-	struct ClusterPageWalRefV1 *holder_first);
-extern ResourceXApplyResult cluster_pcm_lock_resource_x_block_to_n_drop_x_source_exact(
-	const ResourceXDecodedFrame *block, int32 authenticated_master_node,
-	const ResourceXDecodedFrame *blocked_status, const ResourceXDecodedFrame *image_envelope,
-	const struct ClusterPcmOwnSnapshot *revoking, const ResourceXLocalOwnerHandle *owner,
 	struct ClusterPageWalRefV1 *holder_first);
 extern ResourceXApplyResult cluster_pcm_lock_resource_x_block_to_n_prepared_x_source_exact(
 	const ResourceXDecodedFrame *block, int32 authenticated_master_node,

@@ -7,6 +7,7 @@ owner is still held.  Keep this fixture deterministic until a native cluster
 fixture can exercise the same path.
 """
 
+import re
 from pathlib import Path
 
 
@@ -32,7 +33,7 @@ def main() -> None:
     drain = _region(
         text,
         'failure_stage = "terminal-content-drain"',
-        'if (tagless_target_x && target_x_drop && !semantic_retained)',
+        'if (!semantic_retained) {',
     )
 
     assert "CLUSTER_PCM_OWN_BUSY" in finish
@@ -47,9 +48,12 @@ def main() -> None:
     assert "WaitLatch" not in drain
     assert "cluster_lmon_wait" not in drain
 
-    trace = "gcs_block_pcm_trace_guard_capture(&retained_drain_trace"
-    assert trace in drain
-    assert drain.index(trace) < drain.index("if (own_result == CLUSTER_PCM_OWN_BUSY)")
+    trace_match = re.search(
+        r"gcs_block_pcm_trace_guard_capture\(\s*&retained_drain_trace\b",
+        drain,
+    )
+    assert trace_match is not None
+    assert trace_match.start() < drain.index("if (own_result == CLUSTER_PCM_OWN_BUSY)")
 
 
 if __name__ == "__main__":

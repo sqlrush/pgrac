@@ -16,6 +16,7 @@
  * Modified by: SqlRush <sqlrush@gmail.com>
  * Check an active PCM reservation under the buffer header lock before output I/O.
  * Trace cold SPACE identity reads during checkpointer PI storage verification.
+ * Keep FSM pages off the PCM direct-init path; FSM page init uses LockBuffer.
  *
  *-------------------------------------------------------------------------
  */
@@ -218,18 +219,6 @@ static inline bool
 cluster_bufmgr_should_pcm_track(BufferDesc *buf)
 {
 	return cluster_pcm_x_buffer_tag_tracked(&buf->tag, cluster_shared_catalog);
-}
-
-/* Caller holds the BufferDesc header lock.  The sidecar REVOKING flag and
- * the first shared-refcount increment are therefore one atomic choice. */
-static inline bool
-cluster_bufmgr_pcm_aux_pin_admission_locked(BufferDesc *buf)
-{
-	Assert(buf != NULL);
-	Assert(pg_atomic_read_u32(&buf->state) & BM_LOCKED);
-	return cluster_pcm_x_aux_pin_admission_allowed(
-		cluster_pcm_is_active(), cluster_bufmgr_should_pcm_track(buf),
-		buf->tag.forkNum, cluster_pcm_own_flags_get(buf->buf_id));
 }
 
 /* Defined with the GCS copy/drop substrate below.  The queue ownership
@@ -1136,51 +1125,21 @@ static bool
 cluster_bufmgr_pcm_direct_init_known_new_locked(BufferDesc *buf,
 											 uint32 buf_state)
 {
-	uint32 flags;
-	uint64 reservation_token;
-	uint64 resource_x_activation_generation;
-	uint64 writer_activation_token;
-	bool aux_pin_handoff_protected = false;
 	bool io_known_new;
 	bool valid_aux_known_new;
 
 	Assert(buf != NULL);
 	Assert(buf_state & BM_LOCKED);
+	/* FSM pages are outside PCM ownership; never certify one as known-new. */
+	if (buf->tag.forkNum == FSM_FORKNUM)
+		return false;
 	io_known_new = (buf_state & BM_VALID) == 0
 		&& (buf_state & BM_IO_IN_PROGRESS) != 0;
 	valid_aux_known_new = (buf_state & BM_VALID) != 0
 		&& (buf_state & BM_IO_IN_PROGRESS) == 0
-		&& (buf->tag.forkNum == VISIBILITYMAP_FORKNUM
-			|| buf->tag.forkNum == FSM_FORKNUM);
-	if (valid_aux_known_new
-		&& cluster_pcm_x_revoke_finish_mode(&buf->tag, 0) == CLUSTER_PCM_X_REVOKE_FINISH_DROP
-		&& BUF_STATE_GET_REFCOUNT(buf_state) == 0)
-	{
-		flags = cluster_pcm_own_flags_get(buf->buf_id);
-		reservation_token
-			= cluster_pcm_own_reservation_token_get(buf->buf_id);
-		writer_activation_token
-			= cluster_pcm_own_writer_activation_token_get(buf->buf_id);
-		resource_x_activation_generation
-			= cluster_pcm_own_resource_x_activation_generation_get(
-				buf->buf_id);
-		/* The fresh proof was armed and consumed while pinned.  Only its exact
-		 * VM/FSM GRANT_PENDING token, or that token's contiguous T2/T3 sidecar,
-		 * may cover the approved pinless network interval.  Mapping eviction
-		 * rejects both live shapes, so no raw descriptor reuse is admitted. */
-		aux_pin_handoff_protected
-			= reservation_token != 0
-			  && reservation_token != UINT64_MAX
-			  && ((flags == PCM_OWN_FLAG_GRANT_PENDING
-				   && writer_activation_token == 0
-				   && resource_x_activation_generation == 0)
-				  || (flags == 0
-					  && writer_activation_token == reservation_token
-					  && resource_x_activation_generation != UINT64_MAX));
-	}
+		&& buf->tag.forkNum == VISIBILITYMAP_FORKNUM;
 	return buf->buffer_type != (uint8)BUF_TYPE_PI
-		&& (BUF_STATE_GET_REFCOUNT(buf_state) != 0
-			|| aux_pin_handoff_protected)
+		&& BUF_STATE_GET_REFCOUNT(buf_state) != 0
 		&& (buf_state & BM_TAG_VALID) != 0
 		&& (buf_state
 			& (BM_DIRTY | BM_JUST_DIRTIED | BM_CHECKPOINT_NEEDED
@@ -2241,9 +2200,9 @@ cluster_bufmgr_pcm_own_release_pinned_s_for_gcs(const BufferTag *tag,
 			result = CLUSTER_PCM_OWN_BUSY;
 		else if (shared_refcount == 0)
 			result = CLUSTER_PCM_OWN_STALE;
-		else if (cluster_pcm_x_revoke_finish_mode(tag, shared_refcount)
+		else if (cluster_pcm_x_revoke_finish_mode(tag)
 				 != CLUSTER_PCM_X_REVOKE_FINISH_RETAIN)
-			result = CLUSTER_PCM_OWN_BUSY;
+			result = CLUSTER_PCM_OWN_INVALID;
 		else
 		{
 			cluster_pcm_own_snapshot_locked(buf, &expected_s);
@@ -5232,21 +5191,16 @@ cluster_bufmgr_pcm_x_writer_prepare_target(BufferDesc *buf, const BufferTag *exp
 	uint64 current_r4_generation = 0;
 	LWLock *content_lock;
 	bool reentered = false;
-	bool drop_handoff = aux_context != NULL
-		&& cluster_pcm_x_revoke_finish_mode(expected_resource, 0) == CLUSTER_PCM_X_REVOKE_FINISH_DROP;
 
 	if (mode != PCM_LOCK_MODE_X || buf == NULL
 		|| expected_resource == NULL
-		/* An auxiliary handoff has already released the pin. Classify the
-		 * original resource, not a slot that DROP may have just cleared. */
-		|| !(drop_handoff
-				 ? cluster_pcm_x_buffer_tag_tracked(expected_resource, cluster_shared_catalog)
-				 : cluster_bufmgr_should_pcm_track(buf))
+		|| !cluster_pcm_x_buffer_tag_tracked(expected_resource, cluster_shared_catalog)
+		|| !cluster_bufmgr_should_pcm_track(buf)
 		|| r4_generation == 0 || r4_generation == UINT64_MAX || absolute_deadline_us == NULL
 		|| *absolute_deadline_us == UINT64_MAX)
 		return NULL;
 	/* A retained handle cannot inherit a pinless acquisition's history. */
-	if (!drop_handoff && aux_context != NULL
+	if (aux_context != NULL
 		&& (aux_context->active || aux_context->reobserve || aux_context->caller.failed_attempt != 0))
 		cluster_bufmgr_resource_x_writer_report_failure(
 			RESOURCE_X_APPLY_BAD_STATE, buf, "retained writer with auxiliary handoff history");
@@ -5285,11 +5239,7 @@ cluster_bufmgr_pcm_x_writer_prepare_target(BufferDesc *buf, const BufferTag *exp
 		MemSet(&context, 0, sizeof(context));
 
 		cluster_content_trace_pair_event(BufferDescriptorGetBuffer(buf), CLPAIR_TARGET_BEGIN, 0);
-		if (drop_handoff) {
-			result = cluster_gcs_resource_x_target_acquire_reobserve_exact(
-				buf, expected_resource, r4_generation, aux_context, &terminal_ref);
-			*absolute_deadline_us = aux_context->absolute_deadline_us;
-		} else {
+		{
 			uint64 *deadline = aux_context ? &aux_context->absolute_deadline_us : absolute_deadline_us;
 
 			result = cluster_bufmgr_pcm_acquire_resident_x(buf, expected_resource, r4_generation,
@@ -5391,9 +5341,8 @@ cluster_bufmgr_pcm_x_writer_prepare_target(BufferDesc *buf, const BufferTag *exp
 			}
 			/* A retained pin binds the caller to one resource. A retry-aware
 			 * caller may discard an observation, but cannot repair a wrong
-			 * tag by acquiring the slot again. Pinless handoffs reobserve
-			 * their original tag through their own acquisition context. */
-			if (result == RESOURCE_X_APPLY_STALE && aux_context == NULL
+			 * tag by acquiring the slot again. */
+			if (result == RESOURCE_X_APPLY_STALE
 				&& !BufferTagsEqual(expected_resource, &buf->tag))
 			{
 				ClusterPcmDecision decision = cluster_pcm_decide_refuse(
@@ -5413,10 +5362,6 @@ cluster_bufmgr_pcm_x_writer_prepare_target(BufferDesc *buf, const BufferTag *exp
 			}
 			if (pass_deferred != NULL && *pass_deferred && result == RESOURCE_X_APPLY_LOCAL_WAIT)
 				return NULL;
-			if (drop_handoff && aux_context->reobserve) {
-				Assert(result == RESOURCE_X_APPLY_NOT_FOUND);
-				return NULL;
-			}
 			(void) cluster_pcm_lock_resource_x_gate_snapshot(&gate);
 			if (gate.phase != RESOURCE_X_GATE_OPEN
 				&& pcm_barrier_refused != NULL
@@ -5986,122 +5931,6 @@ cluster_bufmgr_pcm_x_writer_reset(void)
  * are captured in one critical section. */
 static inline int32 GetPrivateRefCount(Buffer buffer);
 
-bool
-ClusterBufferAuxiliaryObservationUnowned(Buffer buffer)
-{
-	BufferDesc *buf;
-	ClusterPcmXWriterLedgerEntry *entry;
-
-	if (!BufferIsValid(buffer) || BufferIsLocal(buffer) || GetPrivateRefCount(buffer) != 0)
-		return false;
-	buf = GetBufferDescriptor(buffer - 1);
-	entry = cluster_bufmgr_pcm_x_writer_find(buf);
-	return entry != NULL && entry->phase == PCM_X_WRITER_LEDGER_HANDOFF
-		   && !LWLockHeldByMe(BufferDescriptorGetContentLock(buf));
-}
-
-bool
-ClusterBufferDirectInitObservationUnowned(Buffer buffer)
-{
-	BufferDesc *buf;
-
-	if (!BufferIsValid(buffer) || BufferIsLocal(buffer) || GetPrivateRefCount(buffer) != 0)
-		return false;
-	buf = GetBufferDescriptor(buffer - 1);
-	return cluster_bufmgr_pcm_x_writer_find(buf) == NULL
-		   && !LWLockHeldByMe(BufferDescriptorGetContentLock(buf));
-}
-
-/* A DROP-mode resource must drain all pins before completing a revoke. This
- * stack-only handoff releases every private reference owned by this backend
- * and can restore them only to the same tag in the same descriptor.  The
- * Resource-X round and the later ownership snapshot remain the authority;
- * this object grants nothing and survives no call boundary. */
-typedef struct ClusterBufmgrPcmAuxPinHandoff
-{
-	BufferTag	tag;
-	Buffer		buffer;
-	int32		released_refs;
-	bool		active;
-} ClusterBufmgrPcmAuxPinHandoff;
-
-static bool
-cluster_bufmgr_pcm_aux_pin_handoff_begin(
-	BufferDesc *buf, const BufferTag *expected_resource,
-	ClusterBufmgrPcmAuxPinHandoff *handoff)
-{
-	Buffer		buffer;
-	int32		private_refcount;
-	uint32		buf_state;
-	int32		i;
-
-	if (handoff != NULL)
-		memset(handoff, 0, sizeof(*handoff));
-	if (buf == NULL || expected_resource == NULL || handoff == NULL
-		|| cluster_pcm_x_revoke_finish_mode(expected_resource, 0)
-			!= CLUSTER_PCM_X_REVOKE_FINISH_DROP
-		|| LWLockHeldByMe(BufferDescriptorGetContentLock(buf)))
-		return false;
-	buffer = BufferDescriptorGetBuffer(buf);
-	buf_state = LockBufHdr(buf);
-	private_refcount = GetPrivateRefCount(buffer);
-	if (private_refcount <= 0 || (buf_state & BM_VALID) == 0
-		|| !BufferTagsEqual(expected_resource, &buf->tag))
-	{
-		UnlockBufHdr(buf, buf_state);
-		return false;
-	}
-	handoff->tag = buf->tag;
-	handoff->buffer = buffer;
-	handoff->released_refs = private_refcount;
-	UnlockBufHdr(buf, buf_state);
-
-	for (i = 0; i < private_refcount; i++)
-		ReleaseBuffer(buffer);
-	handoff->active = true;
-	return true;
-}
-
-static bool
-cluster_bufmgr_pcm_aux_pin_handoff_finish_exact(
-	BufferDesc *buf, ClusterBufmgrPcmAuxPinHandoff *handoff)
-{
-	RelFileLocator rlocator;
-	uint32		buf_state;
-	int32		reacquired = 0;
-	bool		exact;
-
-	if (buf == NULL || handoff == NULL || !handoff->active
-		|| handoff->buffer != BufferDescriptorGetBuffer(buf)
-		|| handoff->released_refs <= 0)
-		return false;
-	rlocator = BufTagGetRelFileLocator(&handoff->tag);
-	while (reacquired < handoff->released_refs)
-	{
-		if (!ReadRecentBuffer(rlocator,
-				BufTagGetForkNum(&handoff->tag), handoff->tag.blockNum,
-				handoff->buffer))
-			goto repin_failed;
-		reacquired++;
-	}
-	buf_state = LockBufHdr(buf);
-	exact = (buf_state & BM_VALID) != 0
-		&& BufferTagsEqual(&handoff->tag, &buf->tag)
-		&& cluster_pcm_x_revoke_finish_mode(&buf->tag, 0)
-			== CLUSTER_PCM_X_REVOKE_FINISH_DROP
-		&& cluster_bufmgr_pcm_current_image_locked(buf, buf_state);
-	UnlockBufHdr(buf, buf_state);
-	if (!exact)
-		goto repin_failed;
-	handoff->active = false;
-	return true;
-
-repin_failed:
-	while (reacquired-- > 0)
-		ReleaseBuffer(handoff->buffer);
-	return false;
-}
-
 /* Capture the proof projection while tag, ownership, and shared refcount are
  * serialized by the BufferDesc header lock.  The private refcount table is
  * process-local and cannot change concurrently inside this backend. */
@@ -6149,7 +5978,7 @@ cluster_bufmgr_pcm_direct_init_report_failure(BufferDesc *buf, ClusterPcmOwnResu
 							  (unsigned long long)generation, flags)));
 }
 
-/* Join only the exact VM/FSM direct-init reservation already published by
+/* Join only the exact VM direct-init reservation already published by
  * another backend.  The existing per-resource round owns fan-in and its
  * original deadline.  This observer creates neither a stack proof nor a
  * second reservation, and receives no writer permission from this call. */
@@ -6158,10 +5987,8 @@ cluster_bufmgr_pcm_join_aux_direct_init_exact(
 	BufferDesc *buf, ClusterPcmDirectInitKind kind,
 	const ClusterPcmDirectInitSnapshot *observed, uint32 wait_index)
 {
-	ClusterBufmgrPcmAuxPinHandoff pin_handoff;
 	ResourceXAcquisitionRef terminal_ref;
 	ResourceXApplyResult result;
-	bool drop_pin;
 
 	if (buf == NULL || observed == NULL
 		|| cluster_pcm_direct_init_aux_pending_observer_validate(
@@ -6170,12 +5997,6 @@ cluster_bufmgr_pcm_join_aux_direct_init_exact(
 		cluster_bufmgr_pcm_direct_init_report_failure(
 			buf, CLUSTER_PCM_OWN_STALE, observed,
 			"aux direct-init pending observer");
-	drop_pin = cluster_pcm_x_revoke_finish_mode(&observed->tag, 0) == CLUSTER_PCM_X_REVOKE_FINISH_DROP;
-	if (drop_pin && !cluster_bufmgr_pcm_aux_pin_handoff_begin(
-			buf, &observed->tag, &pin_handoff))
-		cluster_bufmgr_pcm_direct_init_report_failure(
-			buf, CLUSTER_PCM_OWN_STALE, observed,
-			"aux direct-init pin handoff");
 	MemSet(&terminal_ref, 0, sizeof(terminal_ref));
 	elog(DEBUG1, "aux consumer join begin: pid=%d tag=%u/%u/%u/%u/%u generation=%llu token=%llu",
 		 MyProcPid, observed->tag.spcOid, observed->tag.dbOid, observed->tag.relNumber,
@@ -6212,18 +6033,6 @@ cluster_bufmgr_pcm_join_aux_direct_init_exact(
 				|| result == RESOURCE_X_APPLY_DUPLICATE
 				? RESOURCE_X_APPLY_STALE : result,
 			buf, "Resource-X auxiliary direct-init join");
-	if (drop_pin && !cluster_bufmgr_pcm_aux_pin_handoff_finish_exact(
-			buf, &pin_handoff))
-	{
-		/* No heap/map bytes or BufferDesc state were changed by this
-		 * follower.  The old numeric Buffer handle may now name a different
-		 * tag, so hand ownership of the retry back to the relation-level
-		 * caller.  It will obtain a fresh pin and re-enter the complete
-		 * proof/Resource-X path; the stale handle is never dereferenced and a
-		 * pre-mutation replacement does not fence the cluster gate. */
-		pin_handoff.active = false;
-		return false;
-	}
 	return true;
 }
 
@@ -6300,7 +6109,7 @@ cluster_bufmgr_pcm_aux_installed_image_matches(ClusterPcmDirectInitKind kind,
 											   const ClusterPcmDirectInitSnapshot *after,
 											   const ResourceXAcquisitionRef *terminal_ref)
 {
-	return (kind == CLUSTER_PCM_DIRECT_INIT_VM || kind == CLUSTER_PCM_DIRECT_INIT_FSM)
+	return kind == CLUSTER_PCM_DIRECT_INIT_VM
 		   && !after->page_is_new && after->buf_id == before->buf_id
 		   && BufferTagsEqual(&after->tag, &before->tag)
 		   && BufferTagsEqual(&after->tag, &terminal_ref->assertion.resource)
@@ -6328,7 +6137,6 @@ cluster_bufmgr_pcm_gate_direct_init(BufferDesc *buf, ClusterPcmDirectInitKind ki
 									ClusterPcmDirectInitProof *proof,
 									bool *pin_replaced)
 {
-	ClusterBufmgrPcmAuxPinHandoff pin_handoff;
 	ClusterPcmDirectInitSnapshot committed_observed;
 	ClusterPcmDirectInitSnapshot observed;
 	ClusterPcmDirectInitSnapshot pending_observed;
@@ -6347,11 +6155,9 @@ cluster_bufmgr_pcm_gate_direct_init(BufferDesc *buf, ClusterPcmDirectInitKind ki
 	uint64		current_writer_r4_generation = 0;
 	uint64		pending_token = 0;
 	uint64		writer_r4_generation = 0;
-	bool		aux_pin_required;
 	bool		armed_vm;
 	bool installed_aux_image;
 	bool resample_torn = true;
-	bool creation_reobserve = false;
 
 	if (pin_replaced != NULL)
 		*pin_replaced = false;
@@ -6361,7 +6167,6 @@ cluster_bufmgr_pcm_gate_direct_init(BufferDesc *buf, ClusterPcmDirectInitKind ki
 	if (proof == NULL)
 		cluster_bufmgr_pcm_direct_init_report_failure(buf, CLUSTER_PCM_OWN_INVALID, NULL,
 												  "direct-init missing proof");
-	aux_pin_required = cluster_pcm_x_revoke_finish_mode(&buf->tag, 0) == CLUSTER_PCM_X_REVOKE_FINISH_DROP;
 
 	if (kind == CLUSTER_PCM_DIRECT_INIT_VM)
 	{
@@ -6395,8 +6200,7 @@ cluster_bufmgr_pcm_gate_direct_init(BufferDesc *buf, ClusterPcmDirectInitKind ki
 		return false;
 	}
 	if (pending_result != CLUSTER_PCM_OWN_OK
-		&& (kind == CLUSTER_PCM_DIRECT_INIT_VM
-			|| kind == CLUSTER_PCM_DIRECT_INIT_FSM)
+		&& kind == CLUSTER_PCM_DIRECT_INIT_VM
 		&& cluster_pcm_direct_init_aux_pending_observer_validate(
 			kind, &observed) == CLUSTER_PCM_OWN_OK
 		&& cluster_pcm_direct_init_target_pending_validate(
@@ -6499,17 +6303,6 @@ cluster_bufmgr_pcm_gate_direct_init(BufferDesc *buf, ClusterPcmDirectInitKind ki
 		cluster_bufmgr_pcm_direct_init_report_failure(buf, pending_result, &observed,
 										  "direct-init consume");
 	}
-	if (aux_pin_required
-		&& !cluster_bufmgr_pcm_aux_pin_handoff_begin(
-			buf, &pending_base.tag, &pin_handoff))
-	{
-		cluster_pcm_own_abort_grant_after_error(
-			buf, &pending_base, pending_token,
-			"direct-init pin handoff");
-		cluster_bufmgr_pcm_direct_init_report_failure(
-			buf, CLUSTER_PCM_OWN_STALE, &pending_observed,
-			"direct-init pin handoff");
-	}
 
 	writer_path = cluster_resource_x_writer_path_snapshot(
 		&writer_r4_generation);
@@ -6528,7 +6321,7 @@ cluster_bufmgr_pcm_gate_direct_init(BufferDesc *buf, ClusterPcmDirectInitKind ki
 			{
 				resource_x_result = cluster_gcs_resource_x_target_direct_init_acquire_exact(
 					buf, &pending_base.tag, writer_r4_generation, pending_base.generation,
-					pending_token, aux_pin_required ? &creation_reobserve : NULL, &terminal_ref);
+					pending_token, &terminal_ref);
 			}
 			PG_CATCH();
 			{
@@ -6538,16 +6331,6 @@ cluster_bufmgr_pcm_gate_direct_init(BufferDesc *buf, ClusterPcmDirectInitKind ki
 				PG_RE_THROW();
 			}
 			PG_END_TRY();
-			if (resource_x_result == RESOURCE_X_APPLY_NOT_FOUND && creation_reobserve
-				&& aux_pin_required && pin_replaced != NULL
-				&& ClusterBufferDirectInitObservationUnowned(BufferDescriptorGetBuffer(buf))) {
-				/* GCS proved the creation obligation consumed/retired, not a
-				 * usable grant. All original pins were already handed off. Do
-				 * not abort a successor token or repin/dereference this handle. */
-				pin_handoff.active = false;
-				*pin_replaced = true;
-				return false;
-			}
 			if (resource_x_result != RESOURCE_X_APPLY_APPLIED
 				&& resource_x_result != RESOURCE_X_APPLY_DUPLICATE)
 			{
@@ -6557,21 +6340,6 @@ cluster_bufmgr_pcm_gate_direct_init(BufferDesc *buf, ClusterPcmDirectInitKind ki
 				cluster_bufmgr_resource_x_writer_report_failure(
 					resource_x_result, buf,
 					"Resource-X direct-init target acquire");
-			}
-			if (aux_pin_required
-				&& !cluster_bufmgr_pcm_aux_pin_handoff_finish_exact(
-					buf, &pin_handoff))
-			{
-				if (pin_replaced == NULL)
-				{
-					cluster_bufmgr_resource_x_fail_closed_current();
-					cluster_bufmgr_resource_x_writer_report_failure(
-						RESOURCE_X_APPLY_STALE, buf,
-						"Resource-X direct-init target repin");
-				}
-				pin_handoff.active = false;
-				*pin_replaced = true;
-				return false;
 			}
 
 			/* The terminal round has already completed T2/T3.  Rebind that
@@ -7277,8 +7045,7 @@ static BlockNumber ExtendBufferedRelShared(BufferManagerRelation bmr,
 										   const struct HwLock *preheld_hw,
 										   const struct ClusterSpaceIdentity *preheld_identity, uint64 preheld_ko_serial);
 typedef enum PinBufferLookupResult {
-	PIN_BUFFER_LOOKUP_RETRY = 0,
-	PIN_BUFFER_LOOKUP_INVALID,
+	PIN_BUFFER_LOOKUP_INVALID = 0,
 	PIN_BUFFER_LOOKUP_VALID,
 	PIN_BUFFER_LOOKUP_OBJECT_RETRY
 } PinBufferLookupResult;
@@ -7539,16 +7306,6 @@ ReadRecentBuffer(RelFileLocator rlocator, ForkNumber forkNum, BlockNumber blockN
 #ifdef USE_PGRAC_CLUSTER
 			if (check_ko
 				&& !cluster_ko_peer_read_current_v3(&ko_sample, rlocator, forkNum, blockNum)) {
-				UnlockBufHdr(bufHdr, buf_state);
-				return false;
-			}
-			if (!have_private_ref
-				&& !cluster_pcm_x_aux_pin_admission_allowed(
-					cluster_pcm_is_active(),
-					cluster_bufmgr_should_pcm_track(bufHdr),
-					bufHdr->tag.forkNum,
-					cluster_pcm_own_flags_get(bufHdr->buf_id)))
-			{
 				UnlockBufHdr(bufHdr, buf_state);
 				return false;
 			}
@@ -9754,7 +9511,6 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 	Buffer		victim_buffer;
 	BufferDesc *victim_buf_hdr;
 	uint32		victim_buf_state;
-	uint32		aux_pin_waits = 0;
 #ifdef USE_PGRAC_CLUSTER
 	bool check_ko;
 	ClusterKoPeerAdmissionV3 ko_sample;
@@ -9800,16 +9556,6 @@ retry_lookup:
 #ifdef USE_PGRAC_CLUSTER
 		if (pin_result == PIN_BUFFER_LOOKUP_OBJECT_RETRY) {
 			cluster_bufmgr_ko_read_wait(smgr->smgr_rlocator.locator, forkNum, blockNum, ko_sample.revision);
-			goto retry_lookup;
-		}
-		if (pin_result == PIN_BUFFER_LOOKUP_RETRY)
-		{
-			(void) cluster_bufmgr_resource_x_wait_retry(
-				BufferDescriptorGetContentLock(buf), buf->buf_id,
-				aux_pin_waits, NULL,
-					1514, "lookup_pin", pin_result, 0);
-			if (aux_pin_waits < PG_UINT32_MAX)
-				aux_pin_waits++;
 			goto retry_lookup;
 		}
 #endif
@@ -9907,16 +9653,6 @@ retry_lookup:
 #ifdef USE_PGRAC_CLUSTER
 		if (pin_result == PIN_BUFFER_LOOKUP_OBJECT_RETRY) {
 			cluster_bufmgr_ko_read_wait(smgr->smgr_rlocator.locator, forkNum, blockNum, ko_sample.revision);
-			goto retry_lookup;
-		}
-		if (pin_result == PIN_BUFFER_LOOKUP_RETRY)
-		{
-			(void) cluster_bufmgr_resource_x_wait_retry(
-				BufferDescriptorGetContentLock(existing_buf_hdr),
-				existing_buf_hdr->buf_id, aux_pin_waits, NULL,
-					1515, "lookup_existing_pin", pin_result, 0);
-			if (aux_pin_waits < PG_UINT32_MAX)
-				aux_pin_waits++;
 			goto retry_lookup;
 		}
 #endif
@@ -10686,7 +10422,7 @@ cluster_bufmgr_cr_copy_v1(const BufferCrKey *key, void *page)
 	buf = GetBufferDescriptor(id);
 	if (check_ko) {
 		PinBufferLookupResult pin = PinBufferForObjectRead(buf, NULL, &ko_sample);
-		if (pin == PIN_BUFFER_LOOKUP_RETRY || pin == PIN_BUFFER_LOOKUP_OBJECT_RETRY) {
+		if (pin == PIN_BUFFER_LOOKUP_OBJECT_RETRY) {
 			LWLockRelease(partition);
 			return false;
 		}
@@ -11300,19 +11036,11 @@ again:
 	Assert(BUF_STATE_GET_REFCOUNT(buf_state) == 0);
 
 #ifdef USE_PGRAC_CLUSTER
-	/* A revoking DROP-mode descriptor is not a victim candidate: pinning it here
-	 * would cross the exact zero-refcount drain.  Preserve clock-sweep's native
-	 * choose-another-victim behavior without waiting. */
 	if (buf_hdr->buffer_type == BUF_TYPE_CR && !BufferCrHeaderValid(buf_hdr, buf_state))
 	{
 		UnlockBufHdr(buf_hdr, buf_state);
 		ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
 						errmsg("invalid read-only buffer selected for reuse")));
-	}
-	if (!cluster_bufmgr_pcm_aux_pin_admission_locked(buf_hdr))
-	{
-		UnlockBufHdr(buf_hdr, buf_state);
-		goto again;
 	}
 	/* PGRAC: Auxiliary processes lack a normal backend slot and synchronous GCS
 	 * eviction path; skip remote-master tracked S victims before pinning or
@@ -11739,7 +11467,6 @@ ExtendBufferedRelSharedInternal(BufferManagerRelation bmr, ForkNumber fork,
 	HwLock		hwlk;
 	ClusterResId hw_resid;
 	uint32		hw_lease_tail = 0;	/* spec-6.12d: parked grant tail */
-	uint32		aux_pin_waits = 0;
 	ClusterSpaceIdentity space_identity;
 	bool		space_reservation = false;
 	bool ko_scoped = ko_serial != NULL;
@@ -12115,9 +11842,6 @@ ExtendBufferedRelSharedInternal(BufferManagerRelation bmr, ForkNumber fork,
 		hash = BufTableHashCode(&tag);
 		partition_lock = BufMappingPartitionLock(hash);
 
-#ifdef USE_PGRAC_CLUSTER
-retry_extend_collision:
-#endif
 		LWLockAcquire(partition_lock, LW_EXCLUSIVE);
 
 		existing_id = BufTableInsert(&tag, hash, victim_buf_hdr->buf_id);
@@ -12140,7 +11864,6 @@ retry_extend_collision:
 		{
 			BufferDesc *existing_hdr = GetBufferDescriptor(existing_id);
 			Block		buf_block;
-			PinBufferLookupResult pin_result;
 #ifdef USE_PGRAC_CLUSTER
 			bool can_wait;
 #endif
@@ -12149,32 +11872,9 @@ retry_extend_collision:
 			 * Pin the existing buffer before releasing the partition lock,
 			 * preventing it from being evicted.
 			 */
-			pin_result = PinBufferForLookup(existing_hdr, strategy);
+			(void) PinBufferForLookup(existing_hdr, strategy);
 
 			LWLockRelease(partition_lock);
-
-#ifdef USE_PGRAC_CLUSTER
-			/*
-			 * A type-17 auxiliary revoke owns the exact descriptor but has not
-			 * changed the mapping yet.  Preserve the native collision polarity:
-			 * keep our clean victim, wait off mapping/header/content locks, then
-			 * re-run the same insert against current mapping bytes.  The existing
-			 * Resource-X gate bounds and interrupts the wait; this creates no new
-			 * extension error, authority, or deadline.
-			 */
-			if (pin_result == PIN_BUFFER_LOOKUP_RETRY)
-			{
-				(void) cluster_bufmgr_resource_x_wait_retry(
-					BufferDescriptorGetContentLock(existing_hdr),
-					existing_hdr->buf_id, aux_pin_waits, NULL,
-					1517, "extend_existing_pin", pin_result, 0);
-				if (aux_pin_waits < PG_UINT32_MAX)
-					aux_pin_waits++;
-				goto retry_extend_collision;
-			}
-#else
-			(void) pin_result;
-#endif
 
 			/*
 			 * The victim buffer we acquired previously is clean and unused,
@@ -12602,54 +12302,11 @@ ReleaseAndReadBuffer(Buffer buffer,
 	return ReadBuffer(relation, blockNum);
 }
 
-/* Pin a mapping-table lookup result.  A first passive DROP-mode pin is the one
- * pin entrance that must share the BufferDesc header linearization with an
- * exact REVOKING publication.  Existing private references already contribute
- * one shared refcount and therefore predate the later zero-refcount drain. */
+/* Pin a mapping-table lookup result. */
 static PinBufferLookupResult
 PinBufferForLookup(BufferDesc *buf, BufferAccessStrategy strategy)
 {
-	Buffer b = BufferDescriptorGetBuffer(buf);
-	PrivateRefCountEntry *ref;
-	uint32 buf_state;
-	bool valid;
-
-	Assert(!BufferIsLocal(b));
-	ref = GetPrivateRefCountEntry(b, true);
-#ifdef USE_PGRAC_CLUSTER
-	if (ref == NULL && cluster_pcm_is_active()
-		&& cluster_bufmgr_should_pcm_track(buf)
-		&& cluster_pcm_x_revoke_finish_mode(&buf->tag, 0) == CLUSTER_PCM_X_REVOKE_FINISH_DROP)
-	{
-		ReservePrivateRefCountEntry();
-		buf_state = LockBufHdr(buf);
-		if (!cluster_pcm_x_aux_pin_admission_allowed(
-				cluster_pcm_is_active(), cluster_bufmgr_should_pcm_track(buf),
-				buf->tag.forkNum,
-				cluster_pcm_own_flags_get(buf->buf_id)))
-		{
-			UnlockBufHdr(buf, buf_state);
-			return PIN_BUFFER_LOOKUP_RETRY;
-		}
-
-		buf_state += BUF_REFCOUNT_ONE;
-		if (strategy == NULL)
-		{
-			if (BUF_STATE_GET_USAGECOUNT(buf_state) < BM_MAX_USAGE_COUNT)
-				buf_state += BUF_USAGECOUNT_ONE;
-		}
-		else if (BUF_STATE_GET_USAGECOUNT(buf_state) == 0)
-			buf_state += BUF_USAGECOUNT_ONE;
-		valid = (buf_state & BM_VALID) != 0;
-		UnlockBufHdr(buf, buf_state);
-
-		VALGRIND_MAKE_MEM_DEFINED(BufHdrGetBlock(buf), BLCKSZ);
-		ref = NewPrivateRefCountEntry(b);
-		ref->refcount++;
-		ResourceOwnerRememberBuffer(CurrentResourceOwner, b);
-		return valid ? PIN_BUFFER_LOOKUP_VALID : PIN_BUFFER_LOOKUP_INVALID;
-	}
-#endif
+	Assert(!BufferIsLocal(BufferDescriptorGetBuffer(buf)));
 	return PinBuffer(buf, strategy)
 		? PIN_BUFFER_LOOKUP_VALID : PIN_BUFFER_LOOKUP_INVALID;
 }
@@ -12674,12 +12331,6 @@ PinBufferForObjectRead(BufferDesc *buf, BufferAccessStrategy strategy,
 										 buf->tag.forkNum, buf->tag.blockNum)) {
 		UnlockBufHdr(buf, state);
 		return PIN_BUFFER_LOOKUP_OBJECT_RETRY;
-	}
-	if (!cluster_pcm_x_aux_pin_admission_allowed(
-			cluster_pcm_is_active(), cluster_bufmgr_should_pcm_track(buf), buf->tag.forkNum,
-			cluster_pcm_own_flags_get(buf->buf_id))) {
-		UnlockBufHdr(buf, state);
-		return PIN_BUFFER_LOOKUP_RETRY;
 	}
 	if (strategy == NULL) {
 		if (BUF_STATE_GET_USAGECOUNT(state) < BM_MAX_USAGE_COUNT)
@@ -13791,11 +13442,6 @@ SyncOneBuffer(int buf_id, bool skip_recently_used, WritebackContext *wb_context)
 	 * advertising BUF_REUSABLE; finish/release serialize the later race with
 	 * the content-lock recheck below. */
 	if (cluster_bufmgr_pcm_x_retained_image_reuse_blocked_locked(bufHdr, buf_state))
-	{
-		UnlockBufHdr(bufHdr, buf_state);
-		return 0;
-	}
-	if (!cluster_bufmgr_pcm_aux_pin_admission_locked(bufHdr))
 	{
 		UnlockBufHdr(bufHdr, buf_state);
 		return 0;
@@ -15336,13 +14982,6 @@ FlushRelationBuffers(Relation rel)
 		ReservePrivateRefCountEntry();
 
 		buf_state = LockBufHdr(bufHdr);
-#ifdef USE_PGRAC_CLUSTER
-		if (!cluster_bufmgr_pcm_aux_pin_admission_locked(bufHdr))
-		{
-			UnlockBufHdr(bufHdr, buf_state);
-			continue;
-		}
-#endif
 		if (BufTagMatchesRelFileLocator(&bufHdr->tag, &rel->rd_locator) &&
 			(buf_state & (BM_VALID | BM_DIRTY)) == (BM_VALID | BM_DIRTY))
 		{
@@ -15441,13 +15080,6 @@ FlushRelationsAllBuffers(SMgrRelation *smgrs, int nrels)
 		ReservePrivateRefCountEntry();
 
 		buf_state = LockBufHdr(bufHdr);
-#ifdef USE_PGRAC_CLUSTER
-		if (!cluster_bufmgr_pcm_aux_pin_admission_locked(bufHdr))
-		{
-			UnlockBufHdr(bufHdr, buf_state);
-			continue;
-		}
-#endif
 		if (BufTagMatchesRelFileLocator(&bufHdr->tag, &srelent->rlocator) &&
 			(buf_state & (BM_VALID | BM_DIRTY)) == (BM_VALID | BM_DIRTY))
 		{
@@ -15537,7 +15169,7 @@ cluster_bufmgr_drain_relation_v3(SMgrRelation smgr, bool flush, uint32 *budget, 
 				UnlockBufHdr(buf, state);
 				return CLUSTER_BUFFER_DRAIN_INVALID;
 			}
-			if (!(state & BM_DIRTY) || !cluster_bufmgr_pcm_aux_pin_admission_locked(buf)) {
+			if (!(state & BM_DIRTY)) {
 				UnlockBufHdr(buf, state);
 				return CLUSTER_BUFFER_DRAIN_WAIT;
 			}
@@ -16045,13 +15677,6 @@ FlushDatabaseBuffers(Oid dbid)
 		ReservePrivateRefCountEntry();
 
 		buf_state = LockBufHdr(bufHdr);
-#ifdef USE_PGRAC_CLUSTER
-		if (!cluster_bufmgr_pcm_aux_pin_admission_locked(bufHdr))
-		{
-			UnlockBufHdr(bufHdr, buf_state);
-			continue;
-		}
-#endif
 		if (bufHdr->tag.dbOid == dbid &&
 			(buf_state & (BM_VALID | BM_DIRTY)) == (BM_VALID | BM_DIRTY))
 		{
@@ -20129,9 +19754,7 @@ LockBufferInternal_trace_impl(Buffer buffer, int mode, bool *pcm_barrier_refused
 	BufferDesc *buf;
 #ifdef USE_PGRAC_CLUSTER
 	BufferTag pcm_expected_resource = {0};
-	ClusterBufmgrPcmAuxPinHandoff pcm_aux_pin_handoff = {0};
 	bool pcm_acquired = false;
-	bool pcm_aux_pin_required = false;
 	bool pcm_pending_set = false;
 	bool pcm_x_writer_managed = false;
 	bool pcm_shared_read_unlock = false;
@@ -20200,10 +19823,6 @@ LockBufferInternal_trace_impl(Buffer buffer, int mode, bool *pcm_barrier_refused
 		if (pcm_mode == PCM_LOCK_MODE_X)
 		{
 			cluster_pcm_vm_metric_note(&pcm_expected_resource, PCM_VM_X_REQUEST);
-			pcm_aux_pin_required
-				= cluster_pcm_x_revoke_finish_mode(
-					&pcm_expected_resource, 0)
-				  == CLUSTER_PCM_X_REVOKE_FINISH_DROP;
 			pcm_writer_path = cluster_resource_x_writer_path_snapshot(
 				&pcm_writer_r4_generation);
 			if (pcm_writer_path != RESOURCE_X_WRITER_TARGET)
@@ -20225,28 +19844,10 @@ LockBufferInternal_trace_impl(Buffer buffer, int mode, bool *pcm_barrier_refused
 			}
 			for (;;)
 			{
-				if (pcm_aux_pin_required
-					&& (!cluster_bufmgr_pcm_aux_pin_handoff_begin(
-							buf, &pcm_expected_resource,
-							&pcm_aux_pin_handoff)
-						|| !BufferTagsEqual(
-							&pcm_aux_pin_handoff.tag,
-							&pcm_expected_resource)))
-					cluster_bufmgr_resource_x_writer_report_failure(
-						RESOURCE_X_APPLY_STALE, buf,
-						"Resource-X target pin handoff");
 				pcm_x_writer = cluster_bufmgr_pcm_x_writer_prepare_target(
 					buf, &pcm_expected_resource, pcm_mode, pcm_writer_r4_generation,
 					&pcm_x_absolute_deadline_us, pcm_barrier_refused, pcm_x_transient_refused,
 					aux_context, pcm_pin_replaced == NULL ? pcm_x_transient_refused : NULL, cleaner);
-				if (pcm_aux_pin_required && aux_context != NULL && aux_context->reobserve) {
-					Assert(pcm_aux_pin_required && pcm_aux_pin_handoff.active);
-					Assert(pcm_x_writer == NULL && pcm_pin_replaced != NULL);
-					Assert(GetPrivateRefCount(buffer) == 0);
-					pcm_aux_pin_handoff.active = false;
-					*pcm_pin_replaced = true;
-					return;
-				}
 				if ((pcm_barrier_refused != NULL && *pcm_barrier_refused)
 					|| (pcm_x_transient_refused != NULL
 						&& *pcm_x_transient_refused))
@@ -20255,33 +19856,6 @@ LockBufferInternal_trace_impl(Buffer buffer, int mode, bool *pcm_barrier_refused
 					cluster_bufmgr_resource_x_writer_report_failure(
 						RESOURCE_X_APPLY_BAD_STATE, buf,
 						"Resource-X target writer context");
-				if (pcm_aux_pin_required
-					&& !cluster_bufmgr_pcm_aux_pin_handoff_finish_exact(
-						buf, &pcm_aux_pin_handoff))
-				{
-					if (pcm_pin_replaced != NULL)
-					{
-						ClusterBufferBarrierCleanupResult cleanup;
-
-						cleanup = cluster_bufmgr_pcm_x_writer_abort_acquiring(
-							pcm_x_writer);
-						if (cleanup != CLUSTER_BUFFER_BARRIER_CLEAN)
-						{
-							cluster_bufmgr_resource_x_fail_closed_current();
-							cluster_bufmgr_resource_x_writer_report_failure(
-								RESOURCE_X_APPLY_BAD_STATE, buf,
-								"Resource-X target replacement cleanup");
-						}
-						pcm_x_writer = NULL;
-						pcm_aux_pin_handoff.active = false;
-						*pcm_pin_replaced = true;
-						return;
-					}
-					cluster_bufmgr_resource_x_fail_closed_current();
-					cluster_bufmgr_resource_x_writer_report_failure(
-						RESOURCE_X_APPLY_STALE, buf,
-						"Resource-X target exact repin");
-				}
 				LWLockAcquire(
 					BufferDescriptorGetContentLock(buf), LW_EXCLUSIVE);
 				if (cluster_bufmgr_pcm_x_writer_activate(
@@ -20330,28 +19904,6 @@ LockBufferInternal_trace_impl(Buffer buffer, int mode, bool *pcm_barrier_refused
 	return;
 
 cluster_lockbuffer_barrier_refusal:
-	if (pcm_aux_pin_handoff.active
-		&& !cluster_bufmgr_pcm_aux_pin_handoff_finish_exact(
-			buf, &pcm_aux_pin_handoff))
-	{
-		/* DROP descriptors are intentionally unpinned while Resource-X
-		 * waits.  Reuse in that interval is pre-mutation drift: an explicit
-		 * replacement-aware caller discards the stale numeric Buffer and
-		 * restarts through its relation-level pin path. */
-		if (pcm_pin_replaced != NULL)
-		{
-			pcm_aux_pin_handoff.active = false;
-			*pcm_pin_replaced = true;
-			Assert(pcm_x_writer == NULL);
-			Assert(!pcm_pending_set);
-			Assert(!pcm_acquired);
-			return;
-		}
-		cluster_bufmgr_resource_x_fail_closed_current();
-		cluster_bufmgr_resource_x_writer_report_failure(
-			RESOURCE_X_APPLY_STALE, buf,
-			"Resource-X barrier exact repin");
-	}
 	if (barrier_site_id != NULL)
 		ClusterObserveBufferBarrierReceipt(
 			*barrier_site_id,
@@ -20493,11 +20045,9 @@ ClusterLockBufferExclusiveAuxiliaryAliasAware(Buffer *buffer, Buffer *alias,
 	if (!BufferIsLocal(*buffer) && cluster_pcm_is_active()) {
 		BufferDesc *buf = GetBufferDescriptor(*buffer - 1);
 
-		/* RETAIN keeps all aliases pinned. DROP must name every pin it releases. */
+		/* Only a pinned VM handle may use this entry; RETAIN keeps all aliases pinned. */
 		bool pins_valid = buf->tag.forkNum == VISIBILITYMAP_FORKNUM
-			? GetPrivateRefCount(*buffer) > 0
-			: (cluster_pcm_x_revoke_finish_mode(&buf->tag, 0) == CLUSTER_PCM_X_REVOKE_FINISH_DROP
-			   && GetPrivateRefCount(*buffer) == 1 + (equal_alias ? 1 : 0));
+			&& GetPrivateRefCount(*buffer) > 0;
 
 		if (!pins_valid
 			|| LWLockHeldByMe(BufferDescriptorGetContentLock(buf)))
@@ -20628,9 +20178,10 @@ ClusterLockBufferShareBarrierAware(Buffer buffer)
 	return !barrier_refused;
 }
 
-/* VM/FSM pages read with RBM_ZERO_ON_ERROR become BM_VALID before their
- * PageIsNew initialization.  Dedicated wrappers are the provenance: a plain
- * LockBuffer(X) on the same N buffer remains queue-only. */
+/* VM pages read with RBM_ZERO_ON_ERROR become BM_VALID before their
+ * PageIsNew initialization.  The dedicated wrapper is the provenance: a plain
+ * LockBuffer(X) on the same N buffer remains queue-only.  FSM pages are not
+ * PCM-tracked and never use this entrance. */
 #ifdef USE_PGRAC_CLUSTER
 static Buffer
 LockBufferForAuxiliaryPageInit(Buffer buffer, ClusterPcmDirectInitKind kind)
@@ -20638,7 +20189,7 @@ LockBufferForAuxiliaryPageInit(Buffer buffer, ClusterPcmDirectInitKind kind)
 	BufferDesc *buf;
 
 	Assert(BufferIsPinned(buffer));
-	Assert(kind == CLUSTER_PCM_DIRECT_INIT_VM || kind == CLUSTER_PCM_DIRECT_INIT_FSM);
+	Assert(kind == CLUSTER_PCM_DIRECT_INIT_VM);
 	if (BufferIsLocal(buffer))
 	{
 		LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
@@ -20646,6 +20197,10 @@ LockBufferForAuxiliaryPageInit(Buffer buffer, ClusterPcmDirectInitKind kind)
 	}
 
 	buf = GetBufferDescriptor(buffer - 1);
+	/* PGRAC: refuse a misrouted kind or FSM fork in every build. */
+	if (kind != CLUSTER_PCM_DIRECT_INIT_VM || buf->tag.forkNum == FSM_FORKNUM)
+		cluster_bufmgr_pcm_direct_init_report_failure(buf, CLUSTER_PCM_OWN_INVALID, NULL,
+													  "auxiliary direct-init fork/kind");
 	if (cluster_pcm_is_active() && cluster_bufmgr_should_pcm_track(buf))
 	{
 		ClusterPcmDirectInitProof direct_init_proof;
@@ -20711,18 +20266,6 @@ LockBufferForVisibilityMapPageInit(Buffer buffer)
 #ifdef USE_PGRAC_CLUSTER
 	return LockBufferForAuxiliaryPageInit(
 		buffer, CLUSTER_PCM_DIRECT_INIT_VM);
-#else
-	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
-	return buffer;
-#endif
-}
-
-Buffer
-LockBufferForFreeSpaceMapPageInit(Buffer buffer)
-{
-#ifdef USE_PGRAC_CLUSTER
-	return LockBufferForAuxiliaryPageInit(
-		buffer, CLUSTER_PCM_DIRECT_INIT_FSM);
 #else
 	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
 	return buffer;
@@ -26292,7 +25835,6 @@ cluster_bufmgr_lock_resident_for_stamp(RelFileLocator rlocator, ForkNumber forkn
 	LWLock	   *partition_lock;
 	int			buf_id;
 	BufferDesc *buf;
-	PinBufferLookupResult pin_result;
 
 	InitBufferTag(&tag, &rlocator, forknum, blocknum);
 	hashcode = BufTableHashCode(&tag);
@@ -26327,10 +25869,8 @@ cluster_bufmgr_lock_resident_for_stamp(RelFileLocator rlocator, ForkNumber forkn
 	 * The standard buffer-hit path (BufferAlloc) pins the same way while
 	 * holding the partition lock, so this is a legal call sequence.
 	 */
-	pin_result = PinBufferForLookup(buf, NULL);
+	(void) PinBufferForLookup(buf, NULL);
 	LWLockRelease(partition_lock);
-	if (pin_result == PIN_BUFFER_LOOKUP_RETRY)
-		return InvalidBuffer;
 
 	LWLockAcquire(BufferDescriptorGetContentLock(buf), LW_EXCLUSIVE);
 
@@ -26519,7 +26059,6 @@ cluster_bufmgr_lock_resident_for_exact_itl_stamp(const struct ClusterItlTouchRec
 	BufferDesc *buf;
 	ClusterPcmOwnSnapshot own;
 	ClusterItlStampSkipReason reason = CLUSTER_ITL_STAMP_SKIP_NONE;
-	PinBufferLookupResult pin_result;
 	Page		page;
 	const ClusterItlSlotData *slot;
 	bool		header_valid;
@@ -26587,15 +26126,8 @@ cluster_bufmgr_lock_resident_for_exact_itl_stamp(const struct ClusterItlTouchRec
 	}
 
 	/* Pin under the partition lock (PinBuffer handles an existing pin). */
-	pin_result = PinBufferForLookup(buf, NULL);
+	(void) PinBufferForLookup(buf, NULL);
 	LWLockRelease(partition_lock);
-	if (pin_result == PIN_BUFFER_LOOKUP_RETRY)
-	{
-		*out_reason = CLUSTER_ITL_STAMP_SKIP_OWNERSHIP_FLAGS_BUSY;
-		if (cluster_trace_tx_identity)
-			cluster_log_itl_stamp_skip(record, *out_reason, NULL);
-		return InvalidBuffer;
-	}
 
 	LWLockAcquire(BufferDescriptorGetContentLock(buf), LW_EXCLUSIVE);
 
@@ -29874,7 +29406,7 @@ cluster_bufmgr_pcm_own_adopt_held_x_revoke(int buffer_id,
 	if (owner == NULL || held_out == NULL || buffer_id < 0 || buffer_id >= NBuffers
 		|| owner->buffer_ownership_generation == 0 || owner->buffer_ownership_generation == UINT64_MAX
 		|| owner->reservation_token == 0 || owner->reservation_token >= UINT64_MAX - 1
-		|| cluster_pcm_x_revoke_finish_mode(&owner->ref.assertion.resource, 0)
+		|| cluster_pcm_x_revoke_finish_mode(&owner->ref.assertion.resource)
 			!= CLUSTER_PCM_X_REVOKE_FINISH_RETAIN)
 		return CLUSTER_PCM_OWN_INVALID;
 	held_out->buffer_id = buffer_id;
@@ -29912,7 +29444,7 @@ cluster_bufmgr_pcm_own_begin_x_revoke_held_by_tag(
 		|| !BufferTagsEqual(tag, &expected_x->tag)
 		|| expected_x->pcm_state != (uint8)PCM_STATE_X
 		|| expected_x->flags != 0
-		|| cluster_pcm_x_revoke_finish_mode(tag, 0)
+		|| cluster_pcm_x_revoke_finish_mode(tag)
 			!= CLUSTER_PCM_X_REVOKE_FINISH_RETAIN)
 		return CLUSTER_PCM_OWN_INVALID;
 	if (ClusterPcmOwnArray == NULL)
@@ -30042,41 +29574,6 @@ cluster_bufmgr_pcm_own_try_drain_held_x_revoke_observed(
 	return result;
 }
 
-/* VM/FSM do not retain a descriptor image.  After REVOKING has atomically
- * closed first-pin admission, prove that every passive predecessor pin has
- * drained before any retained status/image pair is published.  This helper
- * waits for nothing, performs no I/O, and changes no ownership state. */
-ClusterPcmOwnResult
-cluster_bufmgr_pcm_own_try_drain_drop_x_revoke(
-	BufferDesc *buf, const ClusterPcmOwnSnapshot *expected_revoking)
-{
-	ClusterPcmOwnResult result;
-	uint32 buf_state;
-
-	if (buf == NULL || expected_revoking == NULL
-		|| expected_revoking->pcm_state != (uint8)PCM_STATE_X
-		|| expected_revoking->flags != PCM_OWN_FLAG_REVOKING
-		|| expected_revoking->reservation_token == 0
-		|| cluster_pcm_x_revoke_finish_mode(
-			&expected_revoking->tag, 0) != CLUSTER_PCM_X_REVOKE_FINISH_DROP)
-		return CLUSTER_PCM_OWN_INVALID;
-
-	buf_state = LockBufHdr(buf);
-	if (!cluster_pcm_own_fence_matches_locked(buf, expected_revoking)
-		|| (buf_state & BM_VALID) == 0)
-		result = CLUSTER_PCM_OWN_STALE;
-	else if (!cluster_bufmgr_pcm_current_image_locked(buf, buf_state)
-		|| (buf_state & BM_IO_ERROR) != 0)
-		result = CLUSTER_PCM_OWN_CORRUPT;
-	else if (BUF_STATE_GET_REFCOUNT(buf_state) != 0
-		|| (buf_state & BM_IO_IN_PROGRESS) != 0)
-		result = CLUSTER_PCM_OWN_BUSY;
-	else
-		result = CLUSTER_PCM_OWN_OK;
-	UnlockBufHdr(buf, buf_state);
-	return result;
-}
-
 /* Post-arm finish.  Success proves the exact N+PI successor before releasing
  * the long-lived pin. Failure leaves the handle live: proved transient BUSY
  * can transfer it to the shared deferred owner; every hard failure requires
@@ -30161,145 +29658,8 @@ cluster_bufmgr_revoke_wal_retained_locked(BufferDesc *buf, uint32 state,
 		(latest.flags & CLUSTER_PAGE_WAL_NATIVE_FLUSHED) != 0, first_state, &proof->first);
 }
 
-/* Commit a staged DROP-mode source without leaving a BM_VALID mapping behind.
- * The exclusive mapping lock closes the lookup-to-pin window around the
- * zero-refcount proof.  The immutable A-record already owns the copied bytes,
- * so the ordinary revoke commit may clear REVOKING and the descriptor may be
- * removed with the same generation bump as its reuse linearization. */
-static ClusterPcmOwnResult
-cluster_bufmgr_pcm_own_finish_revoke_drop_unpinned(BufferDesc *buf,
-												   const ClusterPcmOwnSnapshot *expected_revoking,
-												   XLogRecPtr expected_lsn,
-												   ClusterPcmOwnSnapshot *out_finished,
-												   ClusterPcmOwnFinishRefusal *out_refusal,
-												   const ResourceXSourceWalRetainedV1 *retained_wal)
-{
-	ClusterPcmXRevokeFinishMode finish_mode;
-	ClusterPcmOwnResult live_result;
-	ClusterPcmOwnResult result = CLUSTER_PCM_OWN_OK;
-	BufferTag tag = expected_revoking->tag;
-	LWLock *partition_lock;
-	uint64 committed_generation = 0;
-	uint64 live_token;
-	uint32 hashcode;
-	uint32 flags;
-	uint32 shared_refcount;
-	uint32 buf_state;
-	int mapped_buf_id;
-	bool content_locked = false;
-	LWLock *content_lock = BufferDescriptorGetContentLock(buf);
-	ClusterPageWalRefV1 first_ref;
-
-	hashcode = BufTableHashCode(&tag);
-	partition_lock = BufMappingPartitionLock(hashcode);
-	LWLockAcquire(partition_lock, LW_EXCLUSIVE);
-	mapped_buf_id = BufTableLookup(&tag, hashcode);
-	if (mapped_buf_id != buf->buf_id) {
-		LWLockRelease(partition_lock);
-		return CLUSTER_PCM_OWN_STALE;
-	}
-
-	buf_state = LockBufHdr(buf);
-	/* Mapping-X plus zero pins excludes a new byte user. Never wait for
-	 * content-X here: a current holder could be waiting on our DATA worker. */
-	if (retained_wal != NULL && BUF_STATE_GET_REFCOUNT(buf_state) == 0
-		&& (buf_state & (BM_DIRTY | BM_JUST_DIRTIED | BM_CHECKPOINT_NEEDED)) != 0) {
-		UnlockBufHdr(buf, buf_state);
-		if (!LWLockConditionalAcquire(content_lock, LW_EXCLUSIVE)) {
-			if (out_refusal != NULL)
-				out_refusal->reason = CLUSTER_PCM_OWN_FINISH_REFUSAL_CONTENT_LOCK;
-			LWLockRelease(partition_lock);
-			return CLUSTER_PCM_OWN_BUSY;
-		}
-		content_locked = true;
-		buf_state = LockBufHdr(buf);
-	}
-	shared_refcount = BUF_STATE_GET_REFCOUNT(buf_state);
-	finish_mode = cluster_pcm_x_revoke_finish_mode(&tag, shared_refcount);
-	if (!BufferTagsEqual(&buf->tag, &tag) || (buf_state & BM_VALID) == 0
-		|| cluster_pcm_own_gen_get(buf->buf_id) != expected_revoking->generation
-		|| buf->pcm_state != expected_revoking->pcm_state)
-		result = CLUSTER_PCM_OWN_STALE;
-	else if (!cluster_bufmgr_pcm_current_image_locked(buf, buf_state))
-		result = CLUSTER_PCM_OWN_CORRUPT;
-	else if (finish_mode == CLUSTER_PCM_X_REVOKE_FINISH_BUSY) {
-		if (out_refusal != NULL) {
-			out_refusal->reason = CLUSTER_PCM_OWN_FINISH_REFUSAL_VM_FSM_PINNED;
-			out_refusal->shared_refcount = shared_refcount;
-		}
-		result = CLUSTER_PCM_OWN_BUSY;
-	}
-	/* Dirty DROP requires the original PENDING first plus the receiving
-	 * dirty-install protocol, not just equal LSNs or a wire copy. */
-	else if ((buf_state & (BM_DIRTY | BM_JUST_DIRTIED | BM_CHECKPOINT_NEEDED)) != 0
-		&& (!content_locked || !cluster_bufmgr_revoke_wal_retained_locked(
-			buf, buf_state, expected_revoking, retained_wal, &first_ref)))
-		result = CLUSTER_PCM_OWN_CORRUPT;
-	else {
-		live_token = cluster_pcm_own_reservation_token_get(buf->buf_id);
-		flags = cluster_pcm_own_flags_get(buf->buf_id);
-		if (out_refusal != NULL) {
-			out_refusal->shared_refcount = shared_refcount;
-			out_refusal->bm_io_in_progress = (buf_state & BM_IO_IN_PROGRESS) != 0;
-			out_refusal->live_flags = flags;
-			out_refusal->live_token = live_token;
-		}
-		if (finish_mode != CLUSTER_PCM_X_REVOKE_FINISH_DROP)
-			result = CLUSTER_PCM_OWN_CORRUPT;
-		else if ((buf_state & BM_IO_IN_PROGRESS) != 0) {
-			if (out_refusal != NULL)
-				out_refusal->reason = CLUSTER_PCM_OWN_FINISH_REFUSAL_IO_IN_PROGRESS;
-			result = CLUSTER_PCM_OWN_BUSY;
-		}
-		else {
-			live_result = cluster_pcm_own_classify_live_flags(flags, live_token);
-			if (live_result == CLUSTER_PCM_OWN_CORRUPT)
-				result = live_result;
-			else if (flags == 0)
-				result = CLUSTER_PCM_OWN_STALE;
-			else if (flags != PCM_OWN_FLAG_REVOKING) {
-				if (out_refusal != NULL)
-					out_refusal->reason = CLUSTER_PCM_OWN_FINISH_REFUSAL_LIVE_FLAGS;
-				result = CLUSTER_PCM_OWN_BUSY;
-			}
-			else if (live_token != expected_revoking->reservation_token)
-				result = CLUSTER_PCM_OWN_STALE;
-			else if (PageGetLSN((Page)BufHdrGetBlock(buf)) != expected_lsn)
-				result = CLUSTER_PCM_OWN_STALE;
-		}
-	}
-
-	if (result == CLUSTER_PCM_OWN_OK)
-		result = cluster_pcm_own_revoke_commit_exact(buf->buf_id, expected_revoking->generation,
-													 expected_revoking->reservation_token,
-													 &committed_generation);
-	if (result != CLUSTER_PCM_OWN_OK) {
-		UnlockBufHdr(buf, buf_state);
-		if (content_locked)
-			LWLockRelease(content_lock);
-		LWLockRelease(partition_lock);
-		return result;
-	}
-
-	Assert(expected_revoking->generation != UINT64_MAX);
-	Assert(committed_generation == expected_revoking->generation + 1);
-	buf->pcm_state = (uint8)PCM_STATE_N;
-	buf->buffer_type = (uint8)BUF_TYPE_CURRENT;
-	/* Historical transition proof immediately before unmapping, not a
-	 * current-image admission snapshot after InvalidateBufferCommitTailLocked. */
-	cluster_pcm_own_snapshot_locked(buf, out_finished);
-	/* PENDING already holds first; the original unmap tail releases only
-	 * the descriptor's reference. No pin can enter before it completes. */
-	if (content_locked)
-		LWLockRelease(content_lock);
-	InvalidateBufferCommitTailLocked(buf, &tag, hashcode, partition_lock, buf_state,
-									 (uint8)PCM_STATE_N, false);
-	cluster_bufmgr_pcm_own_wake_waiters(buf);
-	return CLUSTER_PCM_OWN_OK;
-}
-
 /*
- * Commit one staged S/X source as a retained image, except for VM/FSM.
+ * Commit one staged S/X source as a retained image.
  *
  * Mapping authority binds the tag to the descriptor while this DATA worker
  * takes its own raw pin.  The pin then closes descriptor-retag ABA after the
@@ -30334,7 +29694,6 @@ cluster_bufmgr_pcm_own_finish_revoke_retain_internal(
 	bool forced_test_flush = false;
 	bool defer_data = false;
 	bool retry_output;
-	volatile bool drop_after_flush = false;
 	ClusterPageWalRefV1 first_ref = { 0 };
 #ifdef ENABLE_INJECTION
 	bool finish_fault_armed = false;
@@ -30364,29 +29723,12 @@ cluster_bufmgr_pcm_own_finish_revoke_retain_internal(
 		return CLUSTER_PCM_OWN_NOT_READY;
 
 	tag = expected_revoking->tag;
-	finish_mode = cluster_pcm_x_revoke_finish_mode(&tag, 0);
-	if (finish_mode == CLUSTER_PCM_X_REVOKE_FINISH_INVALID
-		|| (capture_s_holder_lsn && finish_mode != CLUSTER_PCM_X_REVOKE_FINISH_RETAIN))
+	finish_mode = cluster_pcm_x_revoke_finish_mode(&tag);
+	if (finish_mode != CLUSTER_PCM_X_REVOKE_FINISH_RETAIN)
 		return CLUSTER_PCM_OWN_INVALID;
 	retry_output = cluster_shared_config
 		&& (cluster_ic_local_capability_word() & PGRAC_IC_HELLO_CAP_PI_STRUCTURAL_V2) != 0
 		&& (tag.forkNum == MAIN_FORKNUM || tag.forkNum == VISIBILITYMAP_FORKNUM);
-	if (finish_mode == CLUSTER_PCM_X_REVOKE_FINISH_DROP) {
-		bool failed_output;
-
-		/* REVOKING prevents the background writer from taking a new VM
-		 * pin. Retry its failed output with this finish owner's own pin;
-		 * the original zero-pin DROP still owns the final transition. */
-		buf_state = LockBufHdr(buf);
-		failed_output = retry_output && BUF_STATE_GET_REFCOUNT(buf_state) == 0
-			&& (buf_state & (BM_VALID | BM_DIRTY | BM_IO_ERROR))
-				== (BM_VALID | BM_DIRTY | BM_IO_ERROR);
-		UnlockBufHdr(buf, buf_state);
-		if (!failed_output)
-			return cluster_bufmgr_pcm_own_finish_revoke_drop_unpinned(buf, expected_revoking,
-																  expected_lsn, out_retained, out_refusal, retained_wal);
-	} else if (finish_mode != CLUSTER_PCM_X_REVOKE_FINISH_RETAIN)
-		return CLUSTER_PCM_OWN_INVALID;
 
 	/*
 	 * Bind tag -> descriptor under mapping authority, then add this DATA
@@ -30411,14 +29753,6 @@ cluster_bufmgr_pcm_own_finish_revoke_retain_internal(
 	else if ((buf_state & BM_IO_ERROR) != 0
 		&& (!retry_output || (buf_state & BM_DIRTY) == 0))
 		result = CLUSTER_PCM_OWN_CORRUPT;
-	else if (finish_mode == CLUSTER_PCM_X_REVOKE_FINISH_DROP
-		&& BUF_STATE_GET_REFCOUNT(buf_state) != 0) {
-		if (out_refusal != NULL) {
-			out_refusal->reason = CLUSTER_PCM_OWN_FINISH_REFUSAL_VM_FSM_PINNED;
-			out_refusal->shared_refcount = BUF_STATE_GET_REFCOUNT(buf_state);
-		}
-		result = CLUSTER_PCM_OWN_BUSY;
-	}
 	else if ((buf_state & BM_IO_IN_PROGRESS) != 0) {
 		if (out_refusal != NULL) {
 			out_refusal->reason = CLUSTER_PCM_OWN_FINISH_REFUSAL_IO_IN_PROGRESS;
@@ -30560,14 +29894,11 @@ cluster_bufmgr_pcm_own_finish_revoke_retain_internal(
 						result = CLUSTER_PCM_OWN_STALE;
 				}
 
-				if (result == CLUSTER_PCM_OWN_OK
-					&& finish_mode == CLUSTER_PCM_X_REVOKE_FINISH_DROP)
-					drop_after_flush = true;
-				else if (result == CLUSTER_PCM_OWN_OK)
+				if (result == CLUSTER_PCM_OWN_OK)
 					result = cluster_pcm_own_revoke_retain_commit_exact(
 						buf->buf_id, expected_revoking->generation,
 						expected_revoking->reservation_token, &committed_generation);
-				if (result == CLUSTER_PCM_OWN_OK && !drop_after_flush) {
+				if (result == CLUSTER_PCM_OWN_OK) {
 					buf->pcm_state = (uint8)PCM_STATE_N;
 					buf->buffer_type = (uint8)BUF_TYPE_PI;
 					if (defer_data && first_ref.source_flags != 0
@@ -30577,7 +29908,7 @@ cluster_bufmgr_pcm_own_finish_revoke_retain_internal(
 					cluster_pcm_own_snapshot_post_state_locked(buf, buf_state, out_retained);
 				}
 				UnlockBufHdr(buf, buf_state);
-				if (result == CLUSTER_PCM_OWN_OK && !drop_after_flush)
+				if (result == CLUSTER_PCM_OWN_OK)
 					cluster_bufmgr_pcm_own_wake_waiters(buf);
 			}
 		}
@@ -30655,9 +29986,6 @@ cluster_bufmgr_pcm_own_finish_revoke_retain_internal(
 
 	if (caller_pinned)
 		cluster_bufmgr_unpin_for_gcs(buf);
-	if (drop_after_flush)
-		return cluster_bufmgr_pcm_own_finish_revoke_drop_unpinned(buf, expected_revoking,
-			expected_lsn, out_retained, out_refusal, retained_wal);
 #ifdef ENABLE_INJECTION
 	if (result == CLUSTER_PCM_OWN_OK && log_non_target_finish)
 		ereport(LOG,
@@ -31439,8 +30767,7 @@ cluster_bufmgr_shared_leave_release_x(BufferDesc *buf)
 			UnlockBufHdr(buf, buf_state);
 			return false;
 		}
-		if (!cluster_wait_probe_is_zero(&why, 1518, "aux_pin_admission_refused", !cluster_bufmgr_pcm_aux_pin_admission_locked(buf))
-			|| !cluster_wait_probe_is_zero(&why, 1518, "active_ownership_flag", cluster_pcm_own_flags_get(buf->buf_id))
+		if (!cluster_wait_probe_is_zero(&why, 1518, "active_ownership_flag", cluster_pcm_own_flags_get(buf->buf_id))
 			|| !cluster_wait_probe_is_zero(&why, 1518, "pin_count", BUF_STATE_GET_REFCOUNT(buf_state))
 			|| !cluster_wait_probe_is_zero(&why, 1518, "IO_in_progress", buf_state & BM_IO_IN_PROGRESS))
 		{
@@ -31553,11 +30880,6 @@ cluster_bufmgr_flush_and_release_x_for_leave(void)
 		ReservePrivateRefCountEntry();
 
 		buf_state = LockBufHdr(bufHdr);
-		if (!cluster_bufmgr_pcm_aux_pin_admission_locked(bufHdr))
-		{
-			UnlockBufHdr(bufHdr, buf_state);
-			continue;
-		}
 		if ((buf_state & (BM_VALID | BM_DIRTY)) == (BM_VALID | BM_DIRTY) &&
 			(PcmState) bufHdr->pcm_state == PCM_STATE_X)
 		{
